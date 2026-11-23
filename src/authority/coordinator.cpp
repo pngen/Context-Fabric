@@ -629,9 +629,16 @@ void Coordinator::shutdown() {
                 try {
                     abort_pending_op(op, "coordinator shutting down");
                 } catch (const CfError& e) {
-                    op->committed = false;
-                    op->reason = e.what();
-                    op->done.store(true, std::memory_order_release);
+                    // Completed under cv_mutex, like every other completion: the
+                    // caller tests done under that mutex before it waits, and a
+                    // notification that fell between its test and its wait was
+                    // lost, so the caller waited out its whole timeout.
+                    {
+                        std::lock_guard<std::mutex> completion_lock(op->cv_mutex);
+                        op->committed = false;
+                        op->reason = e.what();
+                        op->done.store(true, std::memory_order_release);
+                    }
                     op->cv.notify_all();
                 }
             }
