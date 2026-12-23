@@ -525,6 +525,7 @@ size_t Socket::recv_some(void* data, size_t len, uint64_t timeout_ms) {
             if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) {
                 throw_error(ErrKind::Timeout, "receive timed out");
             }
+            if (err == WSA_OPERATION_ABORTED) throw_error(ErrKind::Transport, "receive cancelled");
             if (err == WSAECONNRESET) throw_error(ErrKind::Transport, "connection reset");
 #else
             if (errno == EINTR) continue;
@@ -550,6 +551,8 @@ void Socket::shutdown_both() {
     if (!valid()) return;
 #if defined(_WIN32)
     ::shutdown(to_fd(fd_), SD_BOTH);
+    // shutdown() alone does not wake a thread already blocked in recv.
+    CancelIoEx(reinterpret_cast<HANDLE>(to_fd(fd_)), nullptr);
 #else
     ::shutdown(to_fd(fd_), SHUT_RDWR);
 #endif

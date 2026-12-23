@@ -36,6 +36,39 @@ All notable changes to Context Fabric are recorded here.
 - FlashTier remains an interface boundary only. Enabling the unwired adapter
   now fails at configure time instead of silently returning `nullptr`.
 
+### Fixed
+
+- A CUDA build on a machine with several toolkits uses the headers of the
+  toolkit whose compiler and runtime it uses. It could fail to link before.
+- Replicate, migrate, persist, restore and verify no longer block the
+  coordinator threads that have to handle the node reports they wait for. One
+  extra thread never takes these operations.
+- Every waiter of a shared condition variable is woken, so a queued request or
+  job is not left waiting for a thread that woke for another reason.
+- A commit that cannot be stored is rolled back and reported to the caller. An
+  abort that cannot be stored still completes the operation.
+- A replication under a read lease keeps the object readable for other leases.
+- A write commit records host memory as the memory domain of the new
+  generation.
+- A restore to another node keeps the former authority as a tracked replica.
+- Copies received for an abandoned transfer are disposed of at the receiver.
+- A restarted node can read and verify the persistent copies it recovered, and
+  it regains authority only after it verified them.
+- A node that registers again while its former session is still open ends that
+  session first.
+- The stores retry replacing a file that another program has open.
+- Shutting down a socket interrupts a receive that is blocked on Windows.
+- A connection that cannot get a thread is refused instead of ending the
+  process.
+- Each connection gets a share of the request queue, so a client that sends
+  without reading does not stall the others.
+- A client connection is closed after a failed call, so a late response is not
+  taken for the answer to the next request.
+- Create and write use the configured timeout while they wait for the result.
+- CLI commands print an error when the coordinator is not reachable.
+- The CLI accepts paths outside ASCII on Windows.
+- Stopping the coordinator does not wait for the next sweep.
+
 ## [1.0.0] - 2026-08-07
 
 Initial release implementing the v1 scope.

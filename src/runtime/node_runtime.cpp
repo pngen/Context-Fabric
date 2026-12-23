@@ -77,7 +77,9 @@ void NodeRuntime::enqueue_job(Job&& job) {
     }
     if (!running_.load()) return;
     queue_.push_back(std::move(job));
-    queue_cv_.notify_one();
+    // Producers waiting for room and workers waiting for jobs share this
+    // condition variable; a single wake-up could reach the wrong kind.
+    queue_cv_.notify_all();
 }
 
 NodeRuntime::Job NodeRuntime::dequeue_job() {
@@ -90,7 +92,7 @@ NodeRuntime::Job NodeRuntime::dequeue_job() {
     }
     Job job = std::move(queue_.front());
     queue_.pop_front();
-    queue_cv_.notify_one();
+    queue_cv_.notify_all();
     return job;
 }
 

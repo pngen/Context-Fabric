@@ -4,6 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -11,7 +14,9 @@
 #include "context_fabric/api/context_fabric.h"
 #include "context_fabric/authority/client.h"
 #include "context_fabric/authority/coordinator.h"
+#include "context_fabric/authority/coordinator_store.h"
 #include "context_fabric/core/prng.h"
+#include "context_fabric/core/version.h"
 #include "context_fabric/runtime/node_runtime.h"
 
 using namespace ctf;
@@ -25,7 +30,8 @@ struct TestCoordinator {
     Telemetry telemetry;
     Coordinator coord;
 
-    TestCoordinator() : store_path(make_store()), coord(make_cfg(store_path), telemetry) {
+    explicit TestCoordinator(const std::function<void(Coordinator::Config&)>& adjust = {})
+        : store_path(make_store()), coord(adjusted(make_cfg(store_path), adjust), telemetry) {
         telemetry.set_stderr_enabled(false);
         if (!coord.start()) throw CfError(ErrKind::Internal, "coordinator start failed");
     }
@@ -35,6 +41,11 @@ struct TestCoordinator {
         fs::remove(store_path, ec);
     }
 
+    static Coordinator::Config adjusted(Coordinator::Config cfg,
+                                        const std::function<void(Coordinator::Config&)>& adjust) {
+        if (adjust) adjust(cfg);
+        return cfg;
+    }
     static std::string make_store() {
         return (fs::temp_directory_path() / ("ctf-coord-" + ObjectId::random().to_hex())).string() + ".store";
     }
@@ -207,6 +218,150 @@ struct BlockedReplicate {
         if (thread.joinable()) thread.join();
     }
 };
+
+// A node driven by the test: it registers, acknowledges every data block it
+// is sent, and reports a result only when the test says so.
+struct ScriptedNode {
+    std::string name;
+    Socket data_listener;
+    uint16_t data_port = 0;
+    std::atomic<bool> accepting{true};
+    std::thread acceptor;
+    Socket control;
+    uint64_t next_request = 1;
+
+    ScriptedNode(const std::string& node_name, uint16_t coord_port, uint32_t caps = kCapHostMemory)
+        : name(node_name) {
+        if (!data_listener.listen("127.0.0.1", 0, data_port)) {
+            throw CfError(ErrKind::Internal, "scripted node data listener failed");
+        }
+        acceptor = std::thread([this] { serve_data(); });
+        try {
+            if (!control.connect("127.0.0.1", coord_port, 5000)) {
+                throw CfError(ErrKind::Internal, "scripted node control connect failed");
+            }
+            HelloReq hello;
+            hello.protocol_version = kProtocolVersion;
+            hello.client_name = name;
+            Writer h;
+            serialize_hello(h, hello);
+            send(kMsgHello, h.data());
+            (void)expect(kMsgHelloResp, 5000);
+            NodeRegisterReq reg;
+            reg.node_id = id();
+            reg.label = name;
+            reg.addr.host = "127.0.0.1";
+            reg.addr.port = data_port;
+            reg.capabilities = caps;
+            reg.max_host_bytes = 64ull * 1024 * 1024;
+            reg.max_accelerator_bytes = (caps & kCapAccelerator) != 0 ? 64ull * 1024 * 1024 : 0;
+            Writer w;
+            serialize_node_register(w, reg);
+            send(kMsgNodeRegister, w.data());
+            (void)expect(kMsgNodeRegisterResp, 5000);
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+    ~ScriptedNode() { stop(); }
+
+    [[nodiscard]] uint64_t id() const { return NodeId::deterministic(name).value(); }
+    void send(MessageType type, const std::vector<uint8_t>& payload) {
+        send_frame(control, type, next_request++, id(), payload, 5000);
+    }
+    // The payload of the next frame of the given type; other frames are skipped.
+    std::vector<uint8_t> expect(MessageType type, uint64_t timeout_ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0) throw CfError(ErrKind::Timeout, "expected frame did not arrive");
+            std::vector<uint8_t> payload;
+            if (recv_frame(control, payload, static_cast<uint64_t>(left.count())).type == type) return payload;
+        }
+    }
+    bool receives(MessageType type, const ObjectId& object, uint64_t timeout_ms) {
+        try {
+            const auto payload = expect(type, timeout_ms);
+            Reader r(payload.data(), payload.size());
+            return type == kMsgInstructAbort ? deserialize_instruct_abort(r).object_id == object
+                                             : deserialize_instruct_dispose(r).object_id == object;
+        } catch (const CfError&) {
+            return false;
+        }
+    }
+    InstructRecvReq expect_recv(uint64_t timeout_ms = 5000) {
+        const auto payload = expect(kMsgInstructRecv, timeout_ms);
+        Reader r(payload.data(), payload.size());
+        return deserialize_instruct_recv(r);
+    }
+    void report_ok(const InstructRecvReq& instr) {
+        DataResultMsg msg;
+        msg.op_token = instr.op_token;
+        msg.object_id = instr.object_id;
+        msg.generation = instr.generation;
+        msg.result = RpcResult::success();
+        msg.bytes_moved = instr.byte_size;
+        msg.crc32c = instr.crc32c;
+        msg.sha = instr.sha;
+        Writer w;
+        serialize_data_result(w, msg);
+        send(kMsgDataResult, w.data());
+    }
+    void serve_data() {
+        while (accepting.load()) {
+            Socket peer = data_listener.accept(50);
+            if (!peer.valid()) continue;
+            try {
+                for (;;) {
+                    std::vector<uint8_t> payload;
+                    (void)recv_frame(peer, payload, 5000);
+                    Reader r(payload.data(), payload.size());
+                    const DataBlockMsg block = deserialize_data_block(r);
+                    DataBlockAckMsg ack;
+                    ack.op_token = block.op_token;
+                    ack.object_id = block.object_id;
+                    ack.generation = block.generation;
+                    ack.seq = block.seq;
+                    ack.result = RpcResult::success();
+                    Writer w;
+                    serialize_data_block_ack(w, ack);
+                    send_frame(peer, kMsgDataBlockAck, 1, id(), w.data(), 5000);
+                }
+            } catch (const CfError&) {
+                // The sender finished or went away.
+            }
+        }
+    }
+    void stop() {
+        accepting.store(false);
+        if (acceptor.joinable()) acceptor.join();
+        control.shutdown_both();
+        control.close();
+    }
+};
+
+// The error kind of a call that is expected to fail, or None.
+template <typename F>
+ErrKind kind_of(F&& call) {
+    try {
+        call();
+        return ErrKind::None;
+    } catch (const CfError& e) {
+        return e.kind();
+    }
+}
+
+uint64_t elapsed_ms(std::chrono::steady_clock::time_point since) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - since)
+                                     .count());
+}
+
+bool lists_node(const std::vector<uint64_t>& nodes, uint64_t node) {
+    return std::find(nodes.begin(), nodes.end(), node) != nodes.end();
+}
 
 uint32_t lifecycle_of(ContextFabric& cf, const ObjectId& id) {
     return cf.inspect(id).lifecycle;
@@ -667,4 +822,383 @@ CF_TEST(authority_keep_source_migration_records_the_real_source_as_replica) {
     CF_CHECK(std::find(ir.replica_nodes.begin(), ir.replica_nodes.end(), node_b) != ir.replica_nodes.end());
     CF_CHECK(std::find(ir.replica_nodes.begin(), ir.replica_nodes.end(), node_a) == ir.replica_nodes.end());
     CF_CHECK(cf.verify(id, node_b, true).ok);
+}
+
+CF_TEST(authority_node_reports_are_handled_while_every_driver_waits) {
+    TestCoordinator tc([](Coordinator::Config& cfg) {
+        cfg.driver_threads = 1;
+        cfg.op_timeout_ms = 3000;
+    });
+    TestNode na("drivers-a", tc.port(), 64ull * 1024 * 1024, false);
+    TestNode nb("drivers-b", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_b = NodeId::deterministic("drivers-b").value();
+    const ObjectId id =
+        cf.create_object(md_with(4096), NodeId::deterministic("drivers-a").value(), generate_content(71, 1, 4096));
+
+    // The only operation driver waits for the reports of both nodes.
+    CF_CHECK(kind_of([&] { cf.replicate(id, node_b); }) == ErrKind::None);
+    CF_CHECK(kind_of([&] { cf.verify(id, node_b, true); }) == ErrKind::None);
+}
+
+CF_TEST(authority_requests_are_answered_while_run_waits) {
+    TestCoordinator tc;
+    std::thread runner([&] { tc.coord.run(); });
+    ErrKind failure = ErrKind::None;
+    {
+        ContextFabric cf;
+        if (cf.connect("127.0.0.1", tc.port(), 5000)) {
+            cf.session().set_timeouts(3000, 3000);
+            failure = kind_of([&] {
+                for (int i = 0; i < 100; ++i) (void)cf.list("");
+            });
+        } else {
+            failure = ErrKind::Transport;
+        }
+    }
+    tc.coord.request_shutdown();
+    runner.join();
+    CF_CHECK(failure == ErrKind::None);
+}
+
+CF_TEST(authority_commit_that_cannot_be_stored_is_rolled_back) {
+    TestCoordinator tc;
+    TestNode na("rollback-a", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ScriptedNode target("rollback-target", tc.port());
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const ObjectId id =
+        cf.create_object(md_with(4096), NodeId::deterministic("rollback-a").value(), generate_content(72, 1, 4096));
+
+    BlockedReplicate replicating(tc.port(), id, target.id());
+    const InstructRecvReq instr = target.expect_recv();
+    // The durable store cannot be replaced while a directory has its name.
+    std::error_code ec;
+    fs::remove(tc.store_path, ec);
+    fs::create_directory(tc.store_path, ec);
+    const auto reported = std::chrono::steady_clock::now();
+    target.report_ok(instr);
+    replicating.join();
+    const uint64_t waited = elapsed_ms(reported);
+    const auto after = cf.inspect(id);
+    const bool reclaimed = target.receives(kMsgInstructDispose, id, 3000);
+    fs::remove(tc.store_path, ec);
+
+    CF_CHECK(replicating.failed.load());
+    CF_CHECK(waited < 5000);
+    CF_CHECK(after.lifecycle == kAvailable);
+    CF_CHECK(after.replica_nodes.empty());
+    CF_CHECK(reclaimed);
+    // With the store back, the same operation commits.
+    BlockedReplicate again(tc.port(), id, target.id());
+    target.report_ok(target.expect_recv());
+    again.join();
+    CF_CHECK(!again.failed.load());
+    CF_CHECK(lists_node(cf.inspect(id).replica_nodes, target.id()));
+}
+
+CF_TEST(authority_transfer_that_was_abandoned_is_reclaimed_at_the_receiver) {
+    TestCoordinator tc([](Coordinator::Config& cfg) { cfg.op_timeout_ms = 500; });
+    TestNode na("orphan-a", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ScriptedNode target("orphan-target", tc.port());
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const ObjectId id =
+        cf.create_object(md_with(4096), NodeId::deterministic("orphan-a").value(), generate_content(73, 1, 4096));
+
+    CF_CHECK(kind_of([&] { cf.replicate(id, target.id()); }) != ErrKind::None);
+    const InstructRecvReq instr = target.expect_recv();
+    CF_CHECK(target.receives(kMsgInstructAbort, id, 3000));
+    // The bytes arrived anyway: nothing refers to them, so they are reclaimed.
+    target.report_ok(instr);
+    CF_CHECK(target.receives(kMsgInstructDispose, id, 3000));
+    CF_CHECK(cf.inspect(id).replica_nodes.empty());
+}
+
+CF_TEST(authority_read_leases_can_be_added_after_a_replication) {
+    TestCoordinator tc;
+    TestNode na("shared-a", tc.port(), 64ull * 1024 * 1024, false);
+    TestNode nb("shared-b", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("shared-a").value();
+    const uint64_t node_b = NodeId::deterministic("shared-b").value();
+    const ObjectId id = cf.create_object(md_with(4096), node_a, generate_content(74, 1, 4096));
+    const Lease first = cf.acquire_read_lease(id, node_a, 60000);
+    CF_CHECK(cf.replicate(id, node_b).node_id == node_b);
+    CF_CHECK(lifecycle_of(cf, id) == static_cast<uint32_t>(LifecycleState::LeasedRead));
+    Lease second;
+    CF_CHECK_NOTHROW(second = cf.acquire_read_lease(id, node_b, 60000));
+    if (second.lease_id != 0) cf.release_lease(id, node_b, second.lease_id);
+    cf.release_lease(id, node_a, first.lease_id);
+    CF_CHECK(lifecycle_of(cf, id) == kAvailable);
+}
+
+CF_TEST(authority_write_to_an_accelerator_object_moves_authority_to_host_memory) {
+    TestCoordinator tc;
+    TestNode na("domain-a", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ScriptedNode device("domain-device", tc.port(), kCapHostMemory | kCapAccelerator);
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const ObjectId id =
+        cf.create_object(md_with(4096), NodeId::deterministic("domain-a").value(), generate_content(75, 1, 4096));
+
+    auto migrating = std::async(std::launch::async, [&] {
+        return kind_of([&] { cf.migrate(id, device.id(), StorageDomain::AcceleratorLocal, false); });
+    });
+    device.report_ok(device.expect_recv());
+    CF_REQUIRE(migrating.get() == ErrKind::None);
+    CF_CHECK(cf.inspect(id).authoritative_domain == static_cast<uint32_t>(StorageDomain::AcceleratorLocal));
+
+    const Lease lease = cf.acquire_write_lease(id, device.id(), 60000);
+    auto writing = std::async(std::launch::async, [&] {
+        return kind_of([&] { cf.write_generation(id, lease, generate_content(76, 1, 4096)); });
+    });
+    const InstructRecvReq write = device.expect_recv();
+    CF_CHECK(write.domain == static_cast<uint32_t>(StorageDomain::HostMemory));
+    device.report_ok(write);
+    CF_CHECK(writing.get() == ErrKind::None);
+    const auto written = cf.inspect(id);
+    CF_CHECK(written.generation.value() == 2);
+    CF_CHECK(written.authoritative_domain == static_cast<uint32_t>(StorageDomain::HostMemory));
+}
+
+CF_TEST(authority_restore_elsewhere_keeps_the_former_authority_tracked) {
+    TestCoordinator tc;
+    TestNode na("former-a", tc.port(), 64ull * 1024 * 1024, false);
+    TestNode nb("former-b", tc.port(), 64ull * 1024 * 1024, false);
+    TestNode nc("former-c", tc.port(), 64ull * 1024 * 1024, true);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 3; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("former-a").value();
+    const uint64_t node_b = NodeId::deterministic("former-b").value();
+    const uint64_t node_c = NodeId::deterministic("former-c").value();
+    const ObjectId id = cf.create_object(md_with(4096), node_a, generate_content(77, 1, 4096));
+    CF_CHECK(cf.replicate(id, node_b).node_id == node_b);
+    CF_CHECK(cf.persist(id, node_c) == node_c);
+    CF_CHECK(cf.restore(id, node_b).node_id == node_b);
+
+    const auto ir = cf.inspect(id);
+    CF_CHECK(ir.authoritative_node == node_b);
+    CF_CHECK(lists_node(ir.replica_nodes, node_a));
+    CF_CHECK(!lists_node(ir.replica_nodes, node_b));
+    CF_CHECK(wait_until([&] {
+        return na.node.objects().has_role(id, Generation::first(), CopyRole::Replica);
+    }, 5000));
+    cf.remove(id);
+    CF_CHECK(wait_until([&] { return !na.node.objects().has_copy(id, Generation::first()); }, 5000));
+}
+
+CF_TEST(authority_restarted_node_serves_persisted_copies_and_regains_only_what_it_holds) {
+    TestCoordinator tc;
+    TestNode na("restart-a", tc.port(), 64ull * 1024 * 1024, false);
+    const std::string root = TestNode::make_root("restart-c");
+    const auto cfg = TestNode::make_cfg("restart-c", tc.port(), 64ull * 1024 * 1024, true, root);
+    Telemetry quiet;
+    quiet.set_stderr_enabled(false);
+    auto nc = std::make_unique<NodeRuntime>(cfg, quiet);
+    CF_REQUIRE(nc->start());
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("restart-a").value();
+    const uint64_t node_c = NodeId::deterministic("restart-c").value();
+    const ObjectId persisted = cf.create_object(md_with(4096), node_a, generate_content(78, 1, 4096));
+    CF_CHECK(cf.persist(persisted, node_c) == node_c);
+    const ObjectId kept = cf.create_object(md_with(4096), node_c, generate_content(79, 1, 4096));
+    CF_CHECK(cf.persist(kept, node_c) == node_c);
+    const ObjectId lost = cf.create_object(md_with(4096), node_c, generate_content(80, 1, 4096));
+
+    nc.reset();
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    nc = std::make_unique<NodeRuntime>(cfg, quiet);
+    CF_REQUIRE(nc->start());
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+
+    // The record on disk is served to another node and verified in place.
+    CF_CHECK(kind_of([&] { cf.verify(persisted, node_c, true); }) == ErrKind::None);
+    CF_CHECK(kind_of([&] { cf.restore(persisted, node_a); }) == ErrKind::None);
+    // Authority returns for the object whose bytes survived the restart, and
+    // not for the one that lived only in the memory of the old process.
+    CF_CHECK(wait_until([&] { return lifecycle_of(cf, kept) == kAvailable; }, 5000));
+    CF_CHECK(lifecycle_of(cf, lost) == static_cast<uint32_t>(LifecycleState::Recovering));
+    nc.reset();
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+CF_TEST(authority_client_that_does_not_read_does_not_stall_the_fabric) {
+    TestCoordinator tc;
+    TestNode na("stall-a", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    auto md = md_with(4096);
+    md.model_id.assign(4000, 'm');
+    md.compatibility_fingerprint = md.compute_compatibility_fingerprint();
+    const ObjectId id =
+        cf.create_object(md, NodeId::deterministic("stall-a").value(), generate_content(81, 1, 4096));
+
+    Socket silent;
+    CF_REQUIRE(silent.connect("127.0.0.1", tc.port(), 5000));
+    std::atomic<bool> stop{false};
+    std::thread flood([&] {
+        ObjectInspectReq req;
+        req.object_id = id;
+        Writer w;
+        serialize_object_inspect(w, req);
+        try {
+            for (uint64_t i = 1; i <= 20000 && !stop.load(); ++i) {
+                send_frame(silent, kMsgObjectInspect, i, 0, w.data(), 200);
+            }
+        } catch (const CfError&) {
+            // The coordinator stopped reading this connection.
+        }
+    });
+    uint64_t slowest = 0;
+    ErrKind failure = ErrKind::None;
+    cf.session().set_timeouts(20000, 20000);
+    const auto begin = std::chrono::steady_clock::now();
+    while (elapsed_ms(begin) < 3000 && failure == ErrKind::None) {
+        const auto sent = std::chrono::steady_clock::now();
+        failure = kind_of([&] { (void)cf.inspect(id); });
+        slowest = (std::max)(slowest, elapsed_ms(sent));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    stop.store(true);
+    flood.join();
+    silent.close();
+    CF_CHECK(failure == ErrKind::None);
+    CF_CHECK(slowest < 2000);
+}
+
+CF_TEST(authority_node_with_a_full_job_queue_keeps_working) {
+    TestCoordinator tc([](Coordinator::Config& cfg) { cfg.op_timeout_ms = 5000; });
+    const std::string root = TestNode::make_root("fullqueue");
+    auto cfg = TestNode::make_cfg("fullqueue", tc.port(), 64ull * 1024 * 1024, false, root);
+    cfg.job_queue_capacity = 1;
+    Telemetry quiet;
+    quiet.set_stderr_enabled(false);
+    NodeRuntime node(cfg, quiet);
+    CF_REQUIRE(node.start());
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_id = NodeId::deterministic("fullqueue").value();
+    const ObjectId id = cf.create_object(md_with(4096), node_id, generate_content(82, 1, 4096));
+    std::atomic<int> failures{0};
+    std::vector<std::thread> clients;
+    for (int c = 0; c < 8; ++c) {
+        clients.emplace_back([&] {
+            ContextFabric other;
+            if (!other.connect("127.0.0.1", tc.port(), 5000)) {
+                ++failures;
+                return;
+            }
+            for (int i = 0; i < 50 && failures.load() == 0; ++i) {
+                if (kind_of([&] { (void)other.verify(id, node_id, true); }) != ErrKind::None) ++failures;
+            }
+        });
+    }
+    for (auto& client : clients) client.join();
+    node.shutdown();
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    CF_CHECK(failures.load() == 0);
+}
+
+CF_TEST(authority_node_shutdown_does_not_wait_for_an_idle_data_peer) {
+    TestCoordinator tc;
+    const std::string root = TestNode::make_root("idlepeer");
+    auto cfg = TestNode::make_cfg("idlepeer", tc.port(), 64ull * 1024 * 1024, false, root);
+    cfg.op_timeout_ms = 8000;
+    Telemetry quiet;
+    quiet.set_stderr_enabled(false);
+    NodeRuntime node(cfg, quiet);
+    CF_REQUIRE(node.start());
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    Socket idle;
+    CF_REQUIRE(idle.connect("127.0.0.1", node.data_port(), 5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // until a worker reads from it
+    const auto begin = std::chrono::steady_clock::now();
+    node.shutdown();
+    const uint64_t took = elapsed_ms(begin);
+    idle.close();
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    CF_CHECK(took < 3000);
+}
+
+CF_TEST(coordinator_store_is_replaced_while_another_program_reads_it) {
+    const std::string path = TestCoordinator::make_store();
+    CoordinatorStore store(path);
+    CoordinatorSnapshot snapshot;
+    snapshot.epoch = 1;
+    snapshot.seq = 1;
+    store.save(snapshot);
+    std::ifstream reader(path, std::ios::binary);
+    CF_REQUIRE(reader.is_open());
+    std::thread closer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        reader.close();
+    });
+    snapshot.epoch = 2;
+    const ErrKind saved = kind_of([&] { store.save(snapshot); });
+    closer.join();
+    CF_CHECK(saved == ErrKind::None);
+    CF_CHECK(store.load().epoch == 2);
+    std::error_code ec;
+    fs::remove(path, ec);
+}
+
+CF_TEST(client_session_does_not_take_a_late_response_for_the_next_one) {
+    Socket listener;
+    uint16_t port = 0;
+    CF_REQUIRE(listener.listen("127.0.0.1", 0, port));
+    std::thread server([&] {
+        // Answers every request, the first one too late.
+        for (int connection = 0; connection < 2; ++connection) {
+            Socket peer = listener.accept(5000);
+            if (!peer.valid()) return;
+            try {
+                for (;;) {
+                    std::vector<uint8_t> payload;
+                    const FrameHeader request = recv_frame(peer, payload, 2000);
+                    if (connection == 0) std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                    ObjectListResp resp;
+                    resp.result = RpcResult::success();
+                    Writer w;
+                    serialize_object_list_resp(w, resp);
+                    send_frame(peer, kMsgObjectListResp, request.request_id, 0, w.data(), 2000);
+                }
+            } catch (const CfError&) {
+                // The client went away.
+            }
+        }
+    });
+    ClientSession session;
+    const bool connected = session.connect("127.0.0.1", port, 5000);
+    session.set_timeouts(150, 2000);
+    const ErrKind late = kind_of([&] { (void)session.list(""); });
+    const bool still_connected = session.connected();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const ErrKind next = kind_of([&] { (void)session.list(""); });
+    session.set_timeouts(2000, 2000);
+    const bool reconnected = session.connect("127.0.0.1", port, 5000);
+    const ErrKind after = kind_of([&] { (void)session.list(""); });
+    session.close();
+    server.join();
+    CF_CHECK(connected);
+    CF_CHECK(late == ErrKind::Timeout);
+    CF_CHECK(!still_connected);
+    CF_CHECK(next == ErrKind::Transport);
+    CF_CHECK(reconnected);
+    CF_CHECK(after == ErrKind::None);
 }

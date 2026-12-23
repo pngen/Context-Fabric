@@ -2,7 +2,6 @@
 
 #include <thread>
 #include <chrono>
-#include <algorithm>
 
 #include "context_fabric/core/error.h"
 
@@ -36,31 +35,21 @@ ObjectId ContextFabric::create_object(const ContextMetadata& metadata, uint64_t 
     session_.upload_data(resp.data_addr, resp.op_token, resp.object_id, resp.generation, data);
     // Wait for the create to commit (the coordinator commits asynchronously
     // once the node reports the verified upload).
-    const uint64_t old_read_timeout = session_.read_timeout_ms();
-    const uint64_t old_write_timeout = session_.write_timeout_ms();
-    session_.set_timeouts((std::min)(old_read_timeout, uint64_t{1000}), old_write_timeout);
-    try {
-        for (int i = 0; i < 200; ++i) {
-            ObjectInspectResp ir = session_.inspect(resp.object_id);
-            if (ir.has && ir.lifecycle == static_cast<uint32_t>(LifecycleState::Available) &&
-                ir.generation == resp.generation) {
-                session_.set_timeouts(old_read_timeout, old_write_timeout);
-                return resp.object_id;
-            }
-            if (ir.has && ir.lifecycle == static_cast<uint32_t>(LifecycleState::Corrupt)) {
-                throw_error(ErrKind::Integrity, "object creation failed integrity verification");
-            }
-            if (ir.has && (ir.lifecycle == static_cast<uint32_t>(LifecycleState::Released) ||
-                           ir.lifecycle == static_cast<uint32_t>(LifecycleState::Expired))) {
-                throw_error(ErrKind::State, "object creation aborted");
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (int i = 0; i < 200; ++i) {
+        ObjectInspectResp ir = session_.inspect(resp.object_id);
+        if (ir.has && ir.lifecycle == static_cast<uint32_t>(LifecycleState::Available) &&
+            ir.generation == resp.generation) {
+            return resp.object_id;
         }
-    } catch (...) {
-        session_.set_timeouts(old_read_timeout, old_write_timeout);
-        throw;
+        if (ir.has && ir.lifecycle == static_cast<uint32_t>(LifecycleState::Corrupt)) {
+            throw_error(ErrKind::Integrity, "object creation failed integrity verification");
+        }
+        if (ir.has && (ir.lifecycle == static_cast<uint32_t>(LifecycleState::Released) ||
+                       ir.lifecycle == static_cast<uint32_t>(LifecycleState::Expired))) {
+            throw_error(ErrKind::State, "object creation aborted");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    session_.set_timeouts(old_read_timeout, old_write_timeout);
     throw_error(ErrKind::Timeout, "object creation did not commit");
 }
 
@@ -73,29 +62,19 @@ Generation ContextFabric::write_generation(const ObjectId& id, const Lease& writ
     ObjectWriteResp resp = session_.write_generation(id, write_lease.generation.next(), write_lease.lease_id, data);
     if (resp.result.failed()) throw CfError(resp.result.err, resp.result.message);
 
-    const uint64_t old_read_timeout = session_.read_timeout_ms();
-    const uint64_t old_write_timeout = session_.write_timeout_ms();
-    session_.set_timeouts((std::min)(old_read_timeout, uint64_t{1000}), old_write_timeout);
-    try {
-        for (int i = 0; i < 200; ++i) {
-            const ObjectInspectResp ir = session_.inspect(id);
-            if (ir.has && ir.generation == resp.generation &&
-                ir.authoritative_generation == resp.generation.value()) {
-                session_.set_timeouts(old_read_timeout, old_write_timeout);
-                return resp.generation;
-            }
-            if (!ir.has || ir.lifecycle == static_cast<uint32_t>(LifecycleState::Released) ||
-                ir.lifecycle == static_cast<uint32_t>(LifecycleState::Expired) ||
-                ir.lifecycle == static_cast<uint32_t>(LifecycleState::Corrupt)) {
-                throw_error(ErrKind::State, "generation write aborted");
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (int i = 0; i < 200; ++i) {
+        const ObjectInspectResp ir = session_.inspect(id);
+        if (ir.has && ir.generation == resp.generation &&
+            ir.authoritative_generation == resp.generation.value()) {
+            return resp.generation;
         }
-    } catch (...) {
-        session_.set_timeouts(old_read_timeout, old_write_timeout);
-        throw;
+        if (!ir.has || ir.lifecycle == static_cast<uint32_t>(LifecycleState::Released) ||
+            ir.lifecycle == static_cast<uint32_t>(LifecycleState::Expired) ||
+            ir.lifecycle == static_cast<uint32_t>(LifecycleState::Corrupt)) {
+            throw_error(ErrKind::State, "generation write aborted");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    session_.set_timeouts(old_read_timeout, old_write_timeout);
     throw_error(ErrKind::Timeout, "generation write did not commit");
 }
 

@@ -37,4 +37,10 @@ if(CONTEXT_FABRIC_BUILD_CLI)
            COMMAND context-fabric fabric local --nodes 3 --quick)
   set_tests_properties(context_fabric_cli_fabric_local
                        PROPERTIES TIMEOUT 90 LABELS "multiprocess;lifecycle")
+  # The root reaches the coordinator and the node as a path outside ASCII.
+  add_test(NAME context_fabric_cli_utf8_root
+           COMMAND context-fabric fabric local --nodes 1 --quick --size 64KiB
+                   --root "${CMAKE_CURRENT_BINARY_DIR}/wörk-保存")
+  set_tests_properties(context_fabric_cli_utf8_root
+                       PROPERTIES TIMEOUT 90 LABELS "multiprocess;lifecycle")
 endif()

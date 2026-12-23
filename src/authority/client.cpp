@@ -80,13 +80,20 @@ RpcResult ClientSession::send_request_with_id(MessageType req_type, MessageType 
                                               std::vector<uint8_t>& resp_payload, uint64_t request_id) {
     std::lock_guard<std::mutex> lock(rpc_mutex_);
     if (!conn_ || !conn_->is_open()) throw_error(ErrKind::Transport, "not connected to coordinator");
-    conn_->send(req_type, request_id, 0, payload);
-    FrameHeader hdr = conn_->recv(resp_payload);
-    if (hdr.type != resp_type) {
-        throw_error(ErrKind::Protocol, "unexpected response type");
-    }
-    if (hdr.request_id != request_id) {
-        throw_error(ErrKind::Protocol, "response request id mismatch");
+    try {
+        conn_->send(req_type, request_id, 0, payload);
+        FrameHeader hdr = conn_->recv(resp_payload);
+        if (hdr.type != resp_type) {
+            throw_error(ErrKind::Protocol, "unexpected response type");
+        }
+        if (hdr.request_id != request_id) {
+            throw_error(ErrKind::Protocol, "response request id mismatch");
+        }
+    } catch (...) {
+        // The stream no longer matches requests to responses: a late response
+        // would be taken for the answer to the next request.
+        conn_->close();
+        throw;
     }
     return RpcResult::success();
 }

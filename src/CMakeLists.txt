@@ -99,6 +99,9 @@ if(CONTEXT_FABRIC_HAS_CUDA)
     # nvcc does not tolerate MSVC's /FS (edit-and-continue) PDB flag.
     # Set the per-target debug format to Embedded (/Z7) which avoids /FS.
     set_property(TARGET context_fabric_cuda PROPERTY MSVC_DEBUG_INFORMATION_FORMAT Embedded)
+    # The static CUDA runtime names the static C runtime as its default library.
+    # Everything here uses the DLL runtime.
+    target_link_options(context_fabric_cuda PUBLIC /NODEFAULTLIB:LIBCMT)
   endif()
 endif()
 
@@ -131,6 +134,9 @@ if(CONTEXT_FABRIC_BUILD_CLI)
     cli/fabric_launcher.cpp
     cli/process.cpp
   )
+  if(MSVC)
+    target_sources(context-fabric PRIVATE cli/context-fabric.manifest)
+  endif()
   target_include_directories(context-fabric PRIVATE ${PROJECT_SOURCE_DIR}/include)
   target_include_directories(context-fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli)
   if(CONTEXT_FABRIC_BUILD_BENCHMARKS)

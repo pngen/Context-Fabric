@@ -147,6 +147,12 @@ bool parse_coord(const Args& args, std::string& host, uint16_t& port) {
     return true;
 }
 
+bool connect_to(ContextFabric& cf, const std::string& host, uint16_t port) {
+    if (cf.connect(host, port)) return true;
+    std::fprintf(stderr, "error: cannot connect to coordinator\n");
+    return false;
+}
+
 ContextMetadata make_metadata(const Args& args, const std::string& ns, const std::string& name) {
     ContextMetadata md;
     md.namespace_id = ns;
@@ -483,7 +489,7 @@ int cmd_object_inspect(const Args& args) {
         return 2;
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         auto r = cf.inspect(ObjectId::from_hex(*idstr));
         if (!r.has) {
@@ -530,7 +536,7 @@ int cmd_object_list(const Args& args) {
     uint16_t port = 0;
     if (!parse_coord(args, host, port)) return 2;
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     auto ns = args.value("namespace").value_or("");
     auto r = cf.list(ns);
     bool json = args.has("json");
@@ -559,7 +565,7 @@ int cmd_object_lineage(const Args& args) {
         return 2;
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     auto r = cf.lineage(ObjectId::from_hex(*idstr));
     if (r.lineage.empty()) {
         std::printf("no lineage recorded\n");
@@ -585,7 +591,7 @@ int cmd_object_delete(const Args& args) {
         return 2;
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         cf.remove(ObjectId::from_hex(*idstr), args.has("force"));
         std::printf("deleted\n");
@@ -622,7 +628,7 @@ int cmd_lease_acquire(const Args& args) {
     if (!parse_u64_option(args, "duration", duration)) return 2;
 
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         Lease l = lm == LeaseMode::Write ? cf.acquire_write_lease(ObjectId::from_hex(*idstr), holder_node, duration)
                                          : cf.acquire_read_lease(ObjectId::from_hex(*idstr), holder_node, duration);
@@ -659,7 +665,7 @@ int cmd_lease_release(const Args& args) {
         return 2;
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         cf.release_lease(ObjectId::from_hex(*idstr), holder_node, lease_id);
         std::printf("released\n");
@@ -687,7 +693,7 @@ int cmd_replicate(const Args& args) {
         return 2;
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         auto loc = cf.replicate(ObjectId::from_hex(*idstr), target);
         std::printf("replicated to node %llu (%s)\n", static_cast<unsigned long long>(loc.node_id),
@@ -726,7 +732,7 @@ int cmd_migrate(const Args& args) {
         }
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         auto loc = cf.migrate(ObjectId::from_hex(*idstr), target, domain, args.has("keep-source"));
         std::printf("migrated to node %llu (%s) keep-source=%s\n",
@@ -757,7 +763,7 @@ int cmd_persist(const Args& args) {
         }
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         uint64_t node = cf.persist(ObjectId::from_hex(*idstr), on_node);
         std::printf("persisted on node %llu\n", static_cast<unsigned long long>(node));
@@ -786,7 +792,7 @@ int cmd_restore(const Args& args) {
         }
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         auto loc = cf.restore(ObjectId::from_hex(*idstr), to_node);
         std::printf("restored to node %llu (%s)\n", static_cast<unsigned long long>(loc.node_id),
@@ -816,7 +822,7 @@ int cmd_verify(const Args& args) {
         }
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         auto r = cf.verify(ObjectId::from_hex(*idstr), on_node, args.has("deep"));
         std::printf("verified: %s bytes=%llu crc32c=%016llx sha=%016llx duration_ms=%llu\n",
@@ -859,7 +865,7 @@ int cmd_placement(const Args& args) {
         }
     }
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         auto d = cf.query_placement(md, 0, current);
         std::printf("location: node=%llu domain=%s\n", static_cast<unsigned long long>(d.location.node_id),
@@ -911,7 +917,7 @@ int cmd_decide(const Args& args) {
     if (!parse_u64_option(args, "bandwidth", bandwidth, 1)) return 2;
     double bw = static_cast<double>(bandwidth);
     ContextFabric cf;
-    if (!cf.connect(host, port)) return 1;
+    if (!connect_to(cf, host, port)) return 1;
     try {
         auto d = cf.decide_transfer_vs_recompute(md, cn, tn, bw);
         std::printf("decision: %s\n", d.chose_transfer ? "transfer" : "recompute");

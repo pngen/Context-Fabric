@@ -107,7 +107,12 @@ std::vector<uint8_t> NodeObjectStore::read(const ObjectId& id, const Generation&
     std::lock_guard<std::mutex> lock(mutex_);
     const CopyKey key{id, gen};
     auto it = copies_.find(key);
-    if (it == copies_.end()) throw_error(ErrKind::NotFound, "no local copy to read");
+    if (it == copies_.end()) {
+        // Records recovered from disk at startup have no entry here, but the
+        // node holds them and serves them.
+        if (persistent_ && persistent_->contains(id, gen)) return persistent_->get(id, gen);
+        throw_error(ErrKind::NotFound, "no local copy to read");
+    }
 
     // Prefer a serving copy over durable backing. Domain order is explicit so
     // the selected source is deterministic when several physical copies of
@@ -216,7 +221,20 @@ void NodeObjectStore::verify(const ObjectId& id, const Generation& gen, uint64_t
     std::lock_guard<std::mutex> lock(mutex_);
     const CopyKey key{id, gen};
     auto it = copies_.find(key);
-    if (it == copies_.end()) throw_error(ErrKind::NotFound, "no local copy to verify");
+    if (it == copies_.end()) {
+        if (persistent_ && persistent_->contains(id, gen)) {
+            // A recovered record has no recorded fingerprint to compare, so it
+            // is always checked by content.
+            const std::vector<uint8_t> recovered = persistent_->get(id, gen);
+            const IntegrityId actual = compute_integrity(recovered.data(), recovered.size());
+            if (actual.crc32c != expected_crc || actual.sha != expected_sha ||
+                (expected_bytes != 0 && actual.bytes != expected_bytes)) {
+                throw_error(ErrKind::Integrity, "recovered copy does not match expected");
+            }
+            return;
+        }
+        throw_error(ErrKind::NotFound, "no local copy to verify");
+    }
 
     const LocalCopy* copy = nullptr;
     for (StorageDomain domain : {StorageDomain::AcceleratorLocal, StorageDomain::HostMemory,

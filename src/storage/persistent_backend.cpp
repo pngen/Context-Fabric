@@ -11,6 +11,9 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -149,12 +152,33 @@ void flush_file_to_disk(const fs::path& path) {
 #endif
 }
 
+#if defined(_WIN32)
+// Readers, virus scanners and indexers open files without delete sharing; the
+// replacement fails while they do, so it is retried for a moment.
+bool replace_with_retry(const fs::path& source, const fs::path& destination, DWORD& error) {
+    for (DWORD delay = 1, waited = 0;; delay = (std::min)(delay * 2, DWORD{100})) {
+        if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        error = GetLastError();
+        const DWORD attributes = GetFileAttributesW(destination.c_str());
+        const bool refused = attributes != INVALID_FILE_ATTRIBUTES &&
+                             (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+        const bool transient = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+                               error == ERROR_LOCK_VIOLATION;
+        if (!transient || refused || waited >= 2000) return false;
+        Sleep(delay);
+        waited += delay;
+    }
+}
+#endif
+
 void replace_file_atomically(const fs::path& staging, const fs::path& destination) {
 #if defined(_WIN32)
-    if (!MoveFileExW(staging.c_str(), destination.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DWORD error = ERROR_SUCCESS;
+    if (!replace_with_retry(staging, destination, error)) {
         throw_error(ErrKind::Persistence, "atomic persistent record replacement failed",
-                    static_cast<uint64_t>(GetLastError()));
+                    static_cast<uint64_t>(error));
     }
 #else
     std::error_code ec;

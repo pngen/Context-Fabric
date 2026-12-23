@@ -22,7 +22,6 @@ namespace ctf {
 struct Coordinator::Conn {
     uint64_t id = 0;
     Socket sock;
-    std::mutex request_mutex;
     std::mutex send_mutex;
     std::atomic<bool> closed{false};
     std::atomic<uint64_t> node_id{0};
@@ -67,6 +66,7 @@ struct Coordinator::PendingOp {
     Generation previous_generation;
     LifecycleState previous_lifecycle = LifecycleState::Available;
     std::vector<uint64_t> dispose_nodes;
+    uint64_t demoted_node = 0;  // former authority that stays as a replica
 
     // verify op results
     RpcResult verify_result;
@@ -101,6 +101,20 @@ bool is_mutating(MessageType t) {
         case kMsgRestore:
         case kMsgVerify:
         case kMsgCoordShutdownNode:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Operations whose handler waits for reports from the nodes it instructs.
+bool waits_for_nodes(MessageType t) {
+    switch (t) {
+        case kMsgReplicate:
+        case kMsgMigrate:
+        case kMsgPersist:
+        case kMsgRestore:
+        case kMsgVerify:
             return true;
         default:
             return false;
@@ -444,31 +458,66 @@ const CoordNode* Coordinator::find_node(uint64_t node_id) const {
 void Coordinator::enqueue(WorkItem&& item) {
     std::unique_lock<std::mutex> lock(queue_mutex_);
     const size_t item_bytes = item.payload.size();
-    while ((queue_size_ >= cfg_.queue_capacity || item_bytes > cfg_.queue_byte_capacity - queue_bytes_) &&
+    // Each connection gets a share of the queue, so a client that sends
+    // requests without reading the responses cannot fill it for everybody.
+    const size_t share = (std::max)(size_t{1}, cfg_.queue_capacity / cfg_.max_connections);
+    const bool request = item.kind == WorkItem::kRequest;
+    const auto over_share = [&] {
+        const auto queued = queued_by_conn_.find(item.conn_id);
+        return request && queued != queued_by_conn_.end() && queued->second >= share;
+    };
+    while ((queue_size_ >= cfg_.queue_capacity || item_bytes > cfg_.queue_byte_capacity - queue_bytes_ ||
+            over_share()) &&
            running_.load()) {
         queue_cv_.wait(lock);
     }
     if (!running_.load()) return;
+    if (request) ++queued_by_conn_[item.conn_id];
     queue_.push_back(std::move(item));
     ++queue_size_;
     queue_bytes_ += item_bytes;
-    queue_cv_.notify_one();
+    // Drivers, readers and run() wait on this condition variable for
+    // different conditions, so waking a single waiter could wake one that
+    // has nothing to do and leave the item unprocessed.
+    queue_cv_.notify_all();
 }
 
-Coordinator::WorkItem Coordinator::dequeue() {
+Coordinator::WorkItem Coordinator::dequeue(bool runs_operations) {
     std::unique_lock<std::mutex> lock(queue_mutex_);
-    queue_cv_.wait(lock, [&] { return !queue_.empty() || !running_.load(); });
-    if (queue_.empty()) {
+    auto next = queue_.end();
+    queue_cv_.wait(lock, [&] {
+        if (!running_.load()) return true;
+        next = std::find_if(queue_.begin(), queue_.end(), [&](const WorkItem& item) {
+            if (item.kind != WorkItem::kRequest) return true;
+            return busy_conns_.count(item.conn_id) == 0 &&
+                   (runs_operations || !waits_for_nodes(item.hdr.type));
+        });
+        return next != queue_.end();
+    });
+    if (!running_.load()) {
         WorkItem item;
         item.kind = WorkItem::kShutdown;
         return item;
     }
-    WorkItem item = std::move(queue_.front());
-    queue_.pop_front();
+    WorkItem item = std::move(*next);
+    queue_.erase(next);
     --queue_size_;
     queue_bytes_ -= item.payload.size();
-    queue_cv_.notify_one();
+    if (item.kind == WorkItem::kRequest) {
+        busy_conns_.insert(item.conn_id);
+        const auto queued = queued_by_conn_.find(item.conn_id);
+        if (--queued->second == 0) queued_by_conn_.erase(queued);
+    }
+    queue_cv_.notify_all();
     return item;
+}
+
+void Coordinator::finish_request(uint64_t conn_id) {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        busy_conns_.erase(conn_id);
+    }
+    queue_cv_.notify_all();
 }
 
 bool Coordinator::start() {
@@ -490,6 +539,8 @@ bool Coordinator::start() {
         queue_.clear();
         queue_size_ = 0;
         queue_bytes_ = 0;
+        busy_conns_.clear();
+        queued_by_conn_.clear();
     }
     {
         std::lock_guard<std::mutex> lock(conn_mutex_);
@@ -563,12 +614,15 @@ bool Coordinator::start() {
     emit("coordinator.start", doc);
 
     try {
-        driver_threads_.reserve(cfg_.driver_threads);
+        // The extra driver never takes an operation that waits for nodes, so
+        // node reports and heartbeats are handled while every other driver waits.
+        driver_threads_.reserve(cfg_.driver_threads + 1);
         accept_thread_ = std::thread([this] { accept_loop(); });
         sweep_thread_ = std::thread([this] { sweep_loop(); });
         for (size_t i = 0; i < cfg_.driver_threads; ++i) {
-            driver_threads_.emplace_back([this] { driver_loop(); });
+            driver_threads_.emplace_back([this] { driver_loop(true); });
         }
+        driver_threads_.emplace_back([this] { driver_loop(false); });
     } catch (const std::exception& e) {
         fprintf(stderr, "coordinator: failure starting threads: %s\n", e.what());
         running_.store(false);
@@ -709,18 +763,31 @@ void Coordinator::accept_loop() {
                 s.close();
                 continue;
             }
-            auto conn = std::make_shared<Conn>();
-            conn->id = conn_next_id_++;
-            conn->sock = std::move(s);
-            conn->peer = conn->sock.peer_address();
-            conns_[conn->id] = conn;
-            auto reader = std::make_unique<ReaderThread>();
-            ReaderThread* slot = reader.get();
-            slot->thread = std::thread([this, conn, slot] {
-                reader_loop(conn);
-                slot->done.store(true, std::memory_order_release);
-            });
-            reader_threads_.push_back(std::move(reader));
+            uint64_t conn_id = 0;
+            try {
+                auto conn = std::make_shared<Conn>();
+                conn->id = conn_next_id_++;
+                conn->sock = std::move(s);
+                conn->peer = conn->sock.peer_address();
+                conn_id = conn->id;
+                conns_[conn->id] = conn;
+                reader_threads_.push_back(std::make_unique<ReaderThread>());
+                ReaderThread* slot = reader_threads_.back().get();
+                slot->thread = std::thread([this, conn, slot] {
+                    reader_loop(conn);
+                    slot->done.store(true, std::memory_order_release);
+                });
+            } catch (const std::exception& e) {
+                // No thread or memory for this connection: refuse it and keep
+                // serving the others.
+                conns_.erase(conn_id);
+                if (!reader_threads_.empty() && !reader_threads_.back()->thread.joinable()) {
+                    reader_threads_.pop_back();
+                }
+                JsonObject doc;
+                doc.field("error", e.what());
+                emit("coordinator.accept_error", doc);
+            }
         }
     }
     reap_reader_threads();
@@ -751,9 +818,9 @@ void Coordinator::reader_loop(std::shared_ptr<Conn> conn) {
     if (running_.load()) enqueue(std::move(item));
 }
 
-void Coordinator::driver_loop() {
+void Coordinator::driver_loop(bool runs_operations) {
     while (running_.load()) {
-        WorkItem item = dequeue();
+        WorkItem item = dequeue(runs_operations);
         if (item.kind == WorkItem::kShutdown) break;
         if (item.kind == WorkItem::kClose) {
             try {
@@ -765,89 +832,89 @@ void Coordinator::driver_loop() {
             }
             continue;
         }
-        if (item.hdr.type == kMsgNone) continue;
-
-        std::shared_ptr<Conn> conn;
-        {
-            std::lock_guard<std::mutex> lock(conn_mutex_);
-            auto it = conns_.find(item.conn_id);
-            if (it == conns_.end()) continue;
-            conn = it->second;
-        }
-        if (conn->closed.load()) continue;
-
-        std::unique_lock<std::mutex> request_lock(conn->request_mutex);
-        if (conn->closed.load()) continue;
-        conn->active_request_id = item.hdr.request_id;
-        conn->active_request_type = item.hdr.type;
-        conn->active_request_payload_len = item.hdr.payload_len;
-        conn->active_request_payload_crc = item.hdr.payload_crc;
-
-        // Idempotency for mutating requests with a request_id.
-        if (is_mutating(item.hdr.type) && item.hdr.request_id != 0) {
-            const auto key = std::make_pair(item.conn_id, item.hdr.request_id);
-            MessageType cached_type = kMsgNone;
-            std::vector<uint8_t> cached_payload;
-            bool request_matches = true;
-            {
-                std::lock_guard<std::mutex> lock(idem_mutex_);
-                auto idx = idem_index_.find(key);
-                if (idx != idem_index_.end()) {
-                    const IdemEntry& entry = idem_cache_[idx->second];
-                    request_matches = entry.request_type == item.hdr.type &&
-                                      entry.request_payload_len == item.hdr.payload_len &&
-                                      entry.request_payload_crc == item.hdr.payload_crc;
-                    cached_type = entry.response_type;
-                    cached_payload = entry.payload;
-                }
-            }
-            if (cached_type != kMsgNone) {
-                if (request_matches) {
-                    send_to_conn(conn, cached_type, item.hdr.request_id, cached_payload);
-                } else {
-                    const MessageType response_type = response_type_for(item.hdr.type);
-                    if (response_type != kMsgNone) {
-                        const RpcResult fail = RpcResult::failure(
-                            ErrKind::Protocol, "request id reused with a different request");
-                        send_to_conn(conn, response_type, item.hdr.request_id,
-                                     failure_payload(item.hdr.type, fail));
-                    }
-                }
-                conn->active_request_id = 0;
-                conn->active_request_type = kMsgNone;
-                continue;
-            }
-        }
-
-        try {
-            handle_request(conn, item.hdr, item.payload);
-        } catch (const CfError& e) {
-                        MessageType rt = response_type_for(item.hdr.type);
-            RpcResult fail = RpcResult::failure(e.kind(), e.what(), e.code());
-            if (rt != kMsgNone) {
-                if (item.hdr.type == kMsgHello && e.kind() == ErrKind::Protocol) {
-                    conn->closed.store(true);
-                    conn->sock.shutdown_both();
-                } else {
-                    send_to_conn(conn, rt, item.hdr.request_id, failure_payload(item.hdr.type, fail));
-                }
-            } else {
-                conn->closed.store(true);
-                conn->sock.shutdown_both();
-            }
-        } catch (const std::exception& e) {
-            MessageType rt = response_type_for(item.hdr.type);
-            RpcResult fail = RpcResult::failure(ErrKind::Internal, e.what());
-            if (rt != kMsgNone) {
-                send_to_conn(conn, rt, item.hdr.request_id, failure_payload(item.hdr.type, fail));
-            } else {
-                conn->closed.store(true);
-                conn->sock.shutdown_both();
-            }
-        }
-        conn->active_request_id = 0;
-        conn->active_request_type = kMsgNone;
+        if (item.hdr.type != kMsgNone) process_item(item);
+        finish_request(item.conn_id);
     }
+}
+
+void Coordinator::process_item(WorkItem& item) {
+    std::shared_ptr<Conn> conn;
+    {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        auto it = conns_.find(item.conn_id);
+        if (it == conns_.end()) return;
+        conn = it->second;
+    }
+    if (conn->closed.load()) return;
+    conn->active_request_id = item.hdr.request_id;
+    conn->active_request_type = item.hdr.type;
+    conn->active_request_payload_len = item.hdr.payload_len;
+    conn->active_request_payload_crc = item.hdr.payload_crc;
+
+    // Idempotency for mutating requests with a request_id.
+    if (is_mutating(item.hdr.type) && item.hdr.request_id != 0) {
+        const auto key = std::make_pair(item.conn_id, item.hdr.request_id);
+        MessageType cached_type = kMsgNone;
+        std::vector<uint8_t> cached_payload;
+        bool request_matches = true;
+        {
+            std::lock_guard<std::mutex> lock(idem_mutex_);
+            auto idx = idem_index_.find(key);
+            if (idx != idem_index_.end()) {
+                const IdemEntry& entry = idem_cache_[idx->second];
+                request_matches = entry.request_type == item.hdr.type &&
+                                  entry.request_payload_len == item.hdr.payload_len &&
+                                  entry.request_payload_crc == item.hdr.payload_crc;
+                cached_type = entry.response_type;
+                cached_payload = entry.payload;
+            }
+        }
+        if (cached_type != kMsgNone) {
+            if (request_matches) {
+                send_to_conn(conn, cached_type, item.hdr.request_id, cached_payload);
+            } else {
+                const MessageType response_type = response_type_for(item.hdr.type);
+                if (response_type != kMsgNone) {
+                    const RpcResult fail = RpcResult::failure(
+                        ErrKind::Protocol, "request id reused with a different request");
+                    send_to_conn(conn, response_type, item.hdr.request_id,
+                                 failure_payload(item.hdr.type, fail));
+                }
+            }
+            conn->active_request_id = 0;
+            conn->active_request_type = kMsgNone;
+            return;
+        }
+    }
+
+    try {
+        handle_request(conn, item.hdr, item.payload);
+    } catch (const CfError& e) {
+        MessageType rt = response_type_for(item.hdr.type);
+        RpcResult fail = RpcResult::failure(e.kind(), e.what(), e.code());
+        if (rt != kMsgNone) {
+            if (item.hdr.type == kMsgHello && e.kind() == ErrKind::Protocol) {
+                conn->closed.store(true);
+                conn->sock.shutdown_both();
+            } else {
+                send_to_conn(conn, rt, item.hdr.request_id, failure_payload(item.hdr.type, fail));
+            }
+        } else {
+            conn->closed.store(true);
+            conn->sock.shutdown_both();
+        }
+    } catch (const std::exception& e) {
+        MessageType rt = response_type_for(item.hdr.type);
+        RpcResult fail = RpcResult::failure(ErrKind::Internal, e.what());
+        if (rt != kMsgNone) {
+            send_to_conn(conn, rt, item.hdr.request_id, failure_payload(item.hdr.type, fail));
+        } else {
+            conn->closed.store(true);
+            conn->sock.shutdown_both();
+        }
+    }
+    conn->active_request_id = 0;
+    conn->active_request_type = kMsgNone;
 }
 
 void Coordinator::handle_close(uint64_t conn_id) {
@@ -934,6 +1001,10 @@ void Coordinator::handle_register(const std::shared_ptr<Conn>& conn, uint64_t re
     uint64_t session_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        // A registration that replaces a live session means that session is
+        // over even though its connection has not been seen to close yet:
+        // settle its operations, leases and objects before the new one starts.
+        if (node_online(req.node_id)) node_disconnected(req.node_id);
         auto it = nodes_.find(req.node_id);
         if (it != nodes_.end()) {
             it->second.label = req.label;
@@ -966,18 +1037,6 @@ void Coordinator::handle_register(const std::shared_ptr<Conn>& conn, uint64_t re
         }
         session_id = nodes_[req.node_id].session_id;
         session_epoch = nodes_[req.node_id].session_epoch;
-        // A node returning to the fabric restores authority for objects it
-        // still holds (they were marked Recovering during the coordinator
-        // restart because the node was not yet registered).
-        for (auto& [oid, o] : objects_) {
-            if (o.lifecycle == LifecycleState::Recovering && o.authoritative_node == req.node_id) {
-                o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Available);
-                JsonObject d;
-                d.field("id", oid.to_hex());
-                d.field("node", req.node_id);
-                emit("recovery.authority_restored", d);
-            }
-        }
         {
             // Keep the durable session and its connection association ordered
             // with respect to close processing for a replaced connection.
@@ -1004,6 +1063,53 @@ void Coordinator::handle_register(const std::shared_ptr<Conn>& conn, uint64_t re
     Writer w;
     serialize_node_register_resp(w, resp);
     send_to_conn(conn, kMsgNodeRegisterResp, req_id, w.data());
+
+    // Instructions may only follow the registration response, which is the
+    // next frame the node expects.
+    confirm_returning_authority(req.node_id);
+}
+
+void Coordinator::confirm_returning_authority(uint64_t node_id) {
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> requests;  // op token, instruction
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    for (const auto& [oid, o] : objects_) {
+        if (o.lifecycle != LifecycleState::Recovering || o.authoritative_node != node_id) continue;
+        auto op = std::make_shared<PendingOp>();
+        op->op_token = next_sequence();
+        op->object_id = oid;
+        op->generation = o.generation;
+        op->kind = "confirm";
+        op->target_node = node_id;
+        op->created_ms = now_unix_ms();
+        op->timeout_ms = cfg_.op_timeout_ms;
+        pending_ops_[op->op_token] = op;
+
+        InstructVerifyReq verify;
+        verify.op_token = op->op_token;
+        verify.object_id = oid;
+        verify.generation = o.generation;
+        verify.byte_size = o.metadata.byte_size;
+        verify.crc32c = o.integrity.crc32c;
+        verify.sha = o.integrity.sha;
+        verify.deep = 0;
+        Writer w;
+        serialize_instruct_verify(w, verify);
+        requests.emplace_back(op->op_token, w.data());
+    }
+    lock.unlock();
+
+    // Sent without the state lock: the node answers while this still sends,
+    // and its answers need that lock.
+    for (size_t i = 0; i < requests.size(); ++i) {
+        try {
+            send_instruction(node_id, kMsgInstructVerify, requests[i].second);
+        } catch (const CfError&) {
+            // The node left again; its next registration asks once more.
+            lock.lock();
+            for (; i < requests.size(); ++i) pending_ops_.erase(requests[i].first);
+            return;
+        }
+    }
 }
 
 void Coordinator::handle_heartbeat(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
@@ -1062,7 +1168,9 @@ void Coordinator::handle_node_shutdown(const std::shared_ptr<Conn>& conn, uint64
 
 void Coordinator::handle_object_inspect(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
     ObjectInspectReq req = deserialize_object_inspect(r);
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    // Responses are sent after the state lock is released: a client that does
+    // not read would otherwise hold up every other request and heartbeat.
+    std::unique_lock<std::mutex> lock(state_mutex_);
     ObjectInspectResp resp;
     resp.result = RpcResult::success();
     auto it = objects_.find(req.object_id);
@@ -1085,6 +1193,7 @@ void Coordinator::handle_object_inspect(const std::shared_ptr<Conn>& conn, uint6
         resp.created_unix_ms = o.created_unix_ms;
         resp.lineage = o.lineage;
     }
+    lock.unlock();
     Writer w;
     serialize_object_inspect_resp(w, resp);
     send_to_conn(conn, kMsgObjectInspectResp, req_id, w.data());
@@ -1092,13 +1201,14 @@ void Coordinator::handle_object_inspect(const std::shared_ptr<Conn>& conn, uint6
 
 void Coordinator::handle_object_list(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
     ObjectListReq req = deserialize_object_list(r);
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::unique_lock<std::mutex> lock(state_mutex_);
     ObjectListResp resp;
     resp.result = RpcResult::success();
     for (const auto& [id, obj] : objects_) {
         if (!req.namespace_filter.empty() && obj.metadata.namespace_id != req.namespace_filter) continue;
         resp.ids.push_back(id);
     }
+    lock.unlock();
     Writer w;
     serialize_object_list_resp(w, resp);
     send_to_conn(conn, kMsgObjectListResp, req_id, w.data());
@@ -1106,7 +1216,7 @@ void Coordinator::handle_object_list(const std::shared_ptr<Conn>& conn, uint64_t
 
 void Coordinator::handle_lineage(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
     LineageQueryReq req = deserialize_lineage_query(r);
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::unique_lock<std::mutex> lock(state_mutex_);
     LineageQueryResp resp;
     resp.result = RpcResult::success();
     auto it = objects_.find(req.object_id);
@@ -1114,6 +1224,7 @@ void Coordinator::handle_lineage(const std::shared_ptr<Conn>& conn, uint64_t req
         throw_error(ErrKind::NotFound, "object not found");
     }
     resp.lineage = it->second.lineage;
+    lock.unlock();
     Writer w;
     serialize_lineage_query_resp(w, resp);
     send_to_conn(conn, kMsgLineageQueryResp, req_id, w.data());
@@ -1208,7 +1319,7 @@ void Coordinator::handle_object_delete(const std::shared_ptr<Conn>& conn, uint64
 // ---------------------------------------------------------------------------
 void Coordinator::handle_lease_acquire(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
     LeaseAcquireReq req = deserialize_lease_acquire(r);
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::unique_lock<std::mutex> lock(state_mutex_);
     Lease lease;
 
     auto oit = objects_.find(req.object_id);
@@ -1271,6 +1382,7 @@ void Coordinator::handle_lease_acquire(const std::shared_ptr<Conn>& conn, uint64
     } else {
         throw_error(ErrKind::InvalidArgument, "invalid lease mode");
     }
+    lock.unlock();
 
     JsonObject doc;
     doc.field("id", req.object_id.to_hex());
@@ -1290,7 +1402,7 @@ void Coordinator::handle_lease_acquire(const std::shared_ptr<Conn>& conn, uint64
 
 void Coordinator::handle_lease_release(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
     LeaseReleaseReq req = deserialize_lease_release(r);
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::unique_lock<std::mutex> lock(state_mutex_);
     LeaseReleaseResp resp;
     resp.result = RpcResult::success();
 
@@ -1333,6 +1445,7 @@ void Coordinator::handle_lease_release(const std::shared_ptr<Conn>& conn, uint64
             }
         }
     }
+    lock.unlock();
 
     Writer w;
     serialize_lease_release_resp(w, resp);
@@ -1593,20 +1706,47 @@ void Coordinator::handle_data_result(const std::shared_ptr<Conn>& conn, uint64_t
         if (pit != pending_ops_.end()) {
             op = pit->second;
         }
+        const uint64_t reporter = conn->node_id.load();
+        bool current_connection = false;
+        {
+            std::lock_guard<std::mutex> conn_lock(conn_mutex_);
+            auto current = node_conns_.find(reporter);
+            current_connection = reporter != 0 && current != node_conns_.end() && current->second == conn->id;
+        }
+        if ((!op || op->done.load(std::memory_order_acquire)) && current_connection && msg.result.ok) {
+            // The operation was already settled. If it was aborted, the bytes
+            // this node just stored belong to nothing.
+            dispose_uncommitted_copy(reporter, msg.op_token, msg.object_id, msg.generation);
+        }
         if (op && !op->done.load(std::memory_order_acquire)) {
-            const uint64_t reporter = conn->node_id.load();
-            bool current_connection = false;
-            {
-                std::lock_guard<std::mutex> conn_lock(conn_mutex_);
-                auto current = node_conns_.find(reporter);
-                current_connection = reporter != 0 && current != node_conns_.end() && current->second == conn->id;
-            }
             if (!current_connection) throw_error(ErrKind::Protocol, "data result came from an unregistered session");
             if (msg.object_id != op->object_id || msg.generation != op->generation) {
                 throw_error(ErrKind::Protocol, "data result operation identity mismatch");
             }
 
-            if (op->kind == "verify") {
+            if (op->kind == "confirm") {
+                if (reporter != op->target_node) {
+                    throw_error(ErrKind::Protocol, "authority confirmation came from the wrong node");
+                }
+                pending_ops_.erase(op->op_token);
+                auto oit = objects_.find(op->object_id);
+                if (oit != objects_.end() && oit->second.lifecycle == LifecycleState::Recovering &&
+                    oit->second.authoritative_node == reporter && oit->second.generation == op->generation) {
+                    CoordObject& o = oit->second;
+                    JsonObject d;
+                    d.field("id", op->object_id.to_hex());
+                    d.field("node", reporter);
+                    if (msg.result.ok) {
+                        o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Available);
+                        emit("recovery.authority_restored", d);
+                        mark_dirty();
+                        persist_if_dirty();
+                    } else {
+                        d.field("error", msg.result.message);
+                        emit("recovery.authority_not_held", d);
+                    }
+                }
+            } else if (op->kind == "verify") {
                 if (reporter != op->target_node) {
                     throw_error(ErrKind::Protocol, "verify result came from the wrong node");
                 }
@@ -1738,12 +1878,25 @@ void Coordinator::commit_pending_op(std::shared_ptr<PendingOp> op) {
         return;
     }
 
+    const CoordObject before = o;
+    std::optional<Lease> write_lease_before;
+    if (const auto held = write_leases_.find(op->object_id); held != write_leases_.end()) {
+        write_lease_before = held->second;
+    }
+
     std::string opname = op->kind;
     if (op->kind == "replicate") {
         if (std::find(o.replicas.begin(), o.replicas.end(), op->target_node) == o.replicas.end()) {
             o.replicas.push_back(op->target_node);
         }
         o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Available);
+        // Read leases stay valid across a replication, and the object stays
+        // read-leased with them; without that state every further read lease
+        // is refused until the existing ones are gone.
+        const auto reads = read_leases_.find(op->object_id);
+        if (reads != read_leases_.end() && !reads->second.empty()) {
+            o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::LeasedRead);
+        }
     } else if (op->kind == "migrate") {
         o.authoritative_node = op->target_node;
         o.authoritative_domain = op->target_domain;
@@ -1761,6 +1914,10 @@ void Coordinator::commit_pending_op(std::shared_ptr<PendingOp> op) {
         } else {
             o.replicas.erase(std::remove(o.replicas.begin(), o.replicas.end(), migrated_from), o.replicas.end());
         }
+        if (op->target_node != migrated_from) {
+            // The new authority may have been a replica until now.
+            o.replicas.erase(std::remove(o.replicas.begin(), o.replicas.end(), op->target_node), o.replicas.end());
+        }
         o.owner_node = op->target_node;
         o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Available);
         auto wit = write_leases_.find(op->object_id);
@@ -1774,6 +1931,18 @@ void Coordinator::commit_pending_op(std::shared_ptr<PendingOp> op) {
         }
         o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Available);
     } else if (op->kind == "restore") {
+        // The former authority still holds the same generation when it is
+        // online and was in service: it stays a tracked replica, so a later
+        // write, delete or expiry reclaims it.
+        const uint64_t former = o.authoritative_node;
+        if (former != 0 && former != op->target_node && node_online(former) &&
+            op->previous_lifecycle != LifecycleState::Recovering) {
+            if (std::find(o.replicas.begin(), o.replicas.end(), former) == o.replicas.end()) {
+                o.replicas.push_back(former);
+            }
+            op->demoted_node = former;
+        }
+        o.replicas.erase(std::remove(o.replicas.begin(), o.replicas.end(), op->target_node), o.replicas.end());
         o.authoritative_node = op->target_node;
         o.authoritative_domain = StorageDomain::HostMemory;
         o.lease_generation += 1;
@@ -1787,6 +1956,7 @@ void Coordinator::commit_pending_op(std::shared_ptr<PendingOp> op) {
                                 op->dispose_nodes.end());
         o.replicas.clear();
         o.persistent_nodes.clear();
+        o.authoritative_domain = StorageDomain::HostMemory;  // writes land in host memory
         o.generation = op->generation;
         o.metadata.byte_size = op->proposed_byte_size;
         o.metadata.logical_size = op->proposed_byte_size;
@@ -1815,7 +1985,18 @@ void Coordinator::commit_pending_op(std::shared_ptr<PendingOp> op) {
     o.active_op_reports = 0;
 
     mark_dirty();
-    persist_if_dirty();
+    try {
+        persist_if_dirty();
+    } catch (const std::exception& e) {
+        // Nothing was committed: return to the state before the operation and
+        // tell the waiting caller, who would otherwise wait out its timeout.
+        o = before;
+        if (write_lease_before) write_leases_[op->object_id] = *write_lease_before;
+        op->dispose_nodes.clear();
+        op->demoted_node = 0;
+        abort_pending_op(op, std::string("operation could not be made durable: ") + e.what());
+        return;
+    }
 
     {
         std::lock_guard<std::mutex> completion_lock(op->cv_mutex);
@@ -1865,7 +2046,34 @@ void Coordinator::abort_pending_op(std::shared_ptr<PendingOp> op, const std::str
                 }
             }
             mark_dirty();
-            persist_if_dirty();
+            try {
+                persist_if_dirty();
+            } catch (const std::exception&) {
+                // Already reported by persist_if_dirty(). An abort needs no
+                // durable record, because a restart discards operations in
+                // flight, and the next state change writes this one too.
+            }
+        }
+    }
+
+    if (op->kind != "verify" && op->kind != "confirm") {
+        if (op->receiver_done != 0) {
+            if (op->receiver_result.ok) {
+                dispose_uncommitted_copy(op->target_node, op->op_token, op->object_id, op->generation);
+            }
+        } else {
+            // Release what the receiver has set aside for the transfer.
+            InstructAbortReq cancel;
+            cancel.op_token = op->op_token;
+            cancel.object_id = op->object_id;
+            cancel.generation = op->generation;
+            Writer w;
+            serialize_instruct_abort(w, cancel);
+            try {
+                send_instruction(op->target_node, kMsgInstructAbort, w.data());
+            } catch (const CfError&) {
+                // An unreachable node drops the transfer at its own deadline.
+            }
         }
     }
 
@@ -1883,6 +2091,34 @@ void Coordinator::abort_pending_op(std::shared_ptr<PendingOp> op, const std::str
     doc.field("reason", reason);
     emit("coordinator.op_aborted", doc);
 
+}
+
+void Coordinator::dispose_uncommitted_copy(uint64_t node_id, uint64_t op_token, const ObjectId& object_id,
+                                           const Generation& generation) {
+    // Caller holds state_mutex_, which also orders this instruction before
+    // any later operation that sends the same generation to the node.
+    if (node_id == 0 || op_token == 0 || !object_id.valid() || !generation.valid()) return;
+    const auto oit = objects_.find(object_id);
+    if (oit != objects_.end()) {
+        const CoordObject& o = oit->second;
+        const bool holder =
+            o.generation == generation &&
+            (o.authoritative_node == node_id ||
+             std::find(o.replicas.begin(), o.replicas.end(), node_id) != o.replicas.end() ||
+             std::find(o.persistent_nodes.begin(), o.persistent_nodes.end(), node_id) != o.persistent_nodes.end());
+        if (holder || (o.in_flight() && o.active_op_target == node_id)) return;
+    }
+    InstructDisposeReq dispose;
+    dispose.op_token = op_token;
+    dispose.object_id = object_id;
+    dispose.generation = generation;
+    Writer w;
+    serialize_instruct_dispose(w, dispose);
+    try {
+        send_instruction(node_id, kMsgInstructDispose, w.data());
+    } catch (const CfError&) {
+        // Best effort, like every disposal at an unreachable node.
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2225,16 +2461,17 @@ std::vector<uint8_t> Coordinator::orchestrate_transfer(const std::string& kind, 
     // delete its copy until the coordinator has committed, so it is told now.
     // Same-node domain migration (e.g. host -> accelerator) has no separate
     // source process to dispose; the destination already staged the copy.
-    if (kind == "migrate" && source_node != target_node) {
+    const bool moved = kind == "migrate" && source_node != target_node;
+    if (moved || op->demoted_node != 0) {
         InstructDisposeReq dr;
         dr.op_token = op_token;
         dr.object_id = object_id;
         dr.generation = gen;
-        dr.keep_as_replica = keep_source ? 1 : 0;
+        dr.keep_as_replica = keep_source || !moved ? 1 : 0;
         Writer w;
         serialize_instruct_dispose(w, dr);
         try {
-            send_instruction(source_node, kMsgInstructDispose, w.data());
+            send_instruction(moved ? source_node : op->demoted_node, kMsgInstructDispose, w.data());
         } catch (const CfError&) {
         }
     }
@@ -2416,7 +2653,7 @@ void Coordinator::handle_verify(const std::shared_ptr<Conn>& conn, uint64_t req_
 
 void Coordinator::handle_placement_query(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
     PlacementQueryReq req = deserialize_placement_query(r);
-    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::unique_lock<std::mutex> lock(state_mutex_);
     PlacementQueryResp resp;
     resp.result = RpcResult::success();
 
@@ -2443,6 +2680,7 @@ void Coordinator::handle_placement_query(const std::shared_ptr<Conn>& conn, uint
             candidates.push_back(c);
         }
     }
+    lock.unlock();
     if (req.current_node != 0) {
         current.node_id = req.current_node;
         current.domain = StorageDomain::HostMemory;
@@ -2459,7 +2697,6 @@ void Coordinator::handle_placement_query(const std::shared_ptr<Conn>& conn, uint
 
 void Coordinator::handle_decision_query(const std::shared_ptr<Conn>& conn, uint64_t req_id, Reader& r) {
     DecisionQueryReq req = deserialize_decision_query(r);
-    std::lock_guard<std::mutex> lock(state_mutex_);
     DecisionQueryResp resp;
     resp.result = RpcResult::success();
     TransferVsRecompute planner;
@@ -2636,7 +2873,11 @@ void Coordinator::node_disconnected(uint64_t node_id, uint64_t expected_conn_id)
 
 void Coordinator::sweep_loop() {
     while (running_.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        {
+            // Woken by request_shutdown(), so stopping does not wait out the interval.
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait_for(lock, std::chrono::milliseconds(500), [&] { return !running_.load(); });
+        }
         if (!running_.load()) break;
         try {
             sweep_once();

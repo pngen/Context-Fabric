@@ -37,9 +37,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # ---------------------------------------------------------------------------
 set(CONTEXT_FABRIC_HAS_CUDA OFF)
 if(CONTEXT_FABRIC_ENABLE_CUDA)
+  # The compiler comes first: the toolkit search then follows it. The other way
+  # round, a machine with two toolkits compiles with the headers of one and
+  # links the runtime of the other.
+  enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   set(CONTEXT_FABRIC_HAS_CUDA ON)
-  enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   # Match the build host by default instead of silently targeting nvcc's

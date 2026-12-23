@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "context_fabric/core/clock.h"
@@ -97,12 +98,17 @@ private:
     void accept_loop();
     void reap_reader_threads();
     void reader_loop(std::shared_ptr<Conn> conn);
-    void driver_loop();
+    void driver_loop(bool runs_operations);
+    void process_item(WorkItem& item);
     void sweep_loop();
     void sweep_once();
 
     void enqueue(WorkItem&& item);
-    WorkItem dequeue();
+    // Takes the oldest item that may run now: requests of one connection run
+    // one at a time, and only operation drivers take multi-node operations,
+    // which block until participants report through other requests.
+    WorkItem dequeue(bool runs_operations);
+    void finish_request(uint64_t conn_id);
 
     // ---- request handlers (driver threads) ----
     void handle_request(const std::shared_ptr<Conn>& conn, const FrameHeader& hdr,
@@ -151,6 +157,14 @@ private:
     // Node disconnect cleanup.
     void node_disconnected(uint64_t node_id, uint64_t expected_conn_id = 0);
 
+    // Reclaims a copy that a node stored for an operation that did not commit.
+    void dispose_uncommitted_copy(uint64_t node_id, uint64_t op_token, const ObjectId& object_id,
+                                  const Generation& generation);
+
+    // Asks a returning node to confirm the objects it is still authoritative
+    // for; each one returns to service when the node reports the bytes.
+    void confirm_returning_authority(uint64_t node_id);
+
     // Recovery at startup.
     void reconcile_at_startup();
 
@@ -181,6 +195,8 @@ private:
     std::deque<WorkItem> queue_;
     size_t queue_size_ = 0;
     size_t queue_bytes_ = 0;
+    std::unordered_set<uint64_t> busy_conns_;  // connections with a request in progress
+    std::unordered_map<uint64_t, size_t> queued_by_conn_;  // waiting requests per connection
 
     // State (guarded by state_mutex_).
     std::mutex state_mutex_;
