@@ -99,7 +99,7 @@ private:
     void control_loop();
     void heartbeat_loop();
     void accept_loop();
-    void worker_loop();
+    void worker_loop(bool takes_sends);
 
     bool register_with_coordinator();
     void send_data_result(uint64_t op_token, const ObjectId& id, const Generation& gen,
@@ -117,7 +117,7 @@ private:
     void do_verify(const InstructVerifyReq& instr);
 
     void enqueue_job(Job&& job);
-    Job dequeue_job();
+    Job dequeue_job(bool takes_sends);
 
     // Inlined self-load operations (persist / restore self-load).
     void do_self_persist(const InstructRecvReq& instr);

@@ -391,6 +391,7 @@ struct InstructDisposeReq {
     ObjectId object_id;
     Generation generation;
     uint8_t keep_as_replica = 0;  // demote to replica instead of deleting
+    uint8_t keep_persistent = 0;  // delete the serving copies only
 };
 struct InstructShutdownReq {
     uint64_t node_id = 0;

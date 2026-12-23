@@ -579,7 +579,10 @@ bool Coordinator::start() {
                 throw_error(ErrKind::Capacity, "coordinator durable counters are exhausted");
             }
             epoch_.store(snap.epoch + 1);
-            seq_ = snap.seq;
+            // Leases are issued without a durable write, so the stored counter
+            // can be behind. Each epoch starts its own range: an identifier of
+            // an earlier epoch is never issued again.
+            seq_ = (std::max)(snap.seq, static_cast<uint64_t>(epoch_.load()) << 32);
             for (auto& n : snap.nodes) {
                 n.online = false;
                 n.session_id = 0;
@@ -1073,7 +1076,13 @@ void Coordinator::confirm_returning_authority(uint64_t node_id) {
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> requests;  // op token, instruction
     std::unique_lock<std::mutex> lock(state_mutex_);
     for (const auto& [oid, o] : objects_) {
-        if (o.lifecycle != LifecycleState::Recovering || o.authoritative_node != node_id) continue;
+        // A replica is asked too: a node that restarted lost its host memory,
+        // and a replica without its bytes must not be promoted.
+        const bool lost_authority =
+            o.lifecycle == LifecycleState::Recovering && o.authoritative_node == node_id;
+        if (!lost_authority && std::find(o.replicas.begin(), o.replicas.end(), node_id) == o.replicas.end()) {
+            continue;
+        }
         auto op = std::make_shared<PendingOp>();
         op->op_token = next_sequence();
         op->object_id = oid;
@@ -1480,6 +1489,10 @@ void Coordinator::handle_object_create(const std::shared_ptr<Conn>& conn, uint64
             id = req.object_id;
         } else {
             id = ObjectId::deterministic(req.metadata.namespace_id, "obj" + std::to_string(seq_));
+            while (objects_.count(id) != 0) {
+                // A client may have chosen this id for an object of its own.
+                id = ObjectId::deterministic(req.metadata.namespace_id, "obj" + std::to_string(next_sequence()));
+            }
         }
         meta = req.metadata;
         if (meta.compatibility_fingerprint == 0) {
@@ -1730,34 +1743,48 @@ void Coordinator::handle_data_result(const std::shared_ptr<Conn>& conn, uint64_t
                 }
                 pending_ops_.erase(op->op_token);
                 auto oit = objects_.find(op->object_id);
-                if (oit != objects_.end() && oit->second.lifecycle == LifecycleState::Recovering &&
-                    oit->second.authoritative_node == reporter && oit->second.generation == op->generation) {
+                if (oit != objects_.end() && oit->second.generation == op->generation) {
                     CoordObject& o = oit->second;
+                    const bool authority = o.authoritative_node == reporter;
+                    const auto replica = std::find(o.replicas.begin(), o.replicas.end(), reporter);
                     JsonObject d;
                     d.field("id", op->object_id.to_hex());
                     d.field("node", reporter);
                     if (msg.result.ok) {
-                        o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Available);
-                        emit("recovery.authority_restored", d);
-                        mark_dirty();
-                        persist_if_dirty();
-                    } else {
+                        if (authority && o.lifecycle == LifecycleState::Recovering) {
+                            o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Available);
+                            emit("recovery.authority_restored", d);
+                            mark_dirty();
+                            persist_if_dirty();
+                        }
+                    } else if (authority) {
                         d.field("error", msg.result.message);
                         emit("recovery.authority_not_held", d);
+                        if (!o.in_flight() && o.lifecycle != LifecycleState::Recovering &&
+                            LifecycleAuthority::is_legal(o.lifecycle, LifecycleState::Recovering)) {
+                            // The replica was promoted, and perhaps leased,
+                            // before this answer came.
+                            o.lifecycle = LifecycleAuthority::transition(o.lifecycle, LifecycleState::Recovering);
+                            mark_dirty();
+                            persist_if_dirty();
+                        }
+                    } else if (replica != o.replicas.end()) {
+                        d.field("error", msg.result.message);
+                        emit("recovery.replica_not_held", d);
+                        o.replicas.erase(replica);
+                        mark_dirty();
+                        persist_if_dirty();
                     }
                 }
             } else if (op->kind == "verify") {
                 if (reporter != op->target_node) {
                     throw_error(ErrKind::Protocol, "verify result came from the wrong node");
                 }
-                auto oit = objects_.find(op->object_id);
-                if (oit == objects_.end()) throw_error(ErrKind::State, "verified object disappeared");
-                const uint64_t expected_bytes = oit->second.metadata.byte_size;
-                const uint64_t expected_crc = oit->second.integrity.crc32c;
-                const uint64_t expected_sha = oit->second.integrity.sha;
+                // Compared with the generation the node was asked for: a write
+                // or a delete may have been committed since.
                 RpcResult verified = msg.result;
-                if (verified.ok && (msg.bytes_moved != expected_bytes || msg.crc32c != expected_crc ||
-                                    msg.sha != expected_sha)) {
+                if (verified.ok && (msg.bytes_moved != op->proposed_byte_size || msg.crc32c != op->proposed_crc ||
+                                    msg.sha != op->proposed_sha)) {
                     verified = RpcResult::failure(ErrKind::Integrity, "verify result did not match authoritative metadata");
                 }
                 {
@@ -1996,6 +2023,14 @@ void Coordinator::commit_pending_op(std::shared_ptr<PendingOp> op) {
         op->demoted_node = 0;
         abort_pending_op(op, std::string("operation could not be made durable: ") + e.what());
         return;
+    }
+
+    // The target holds verified bytes now, whatever it held when it returned.
+    for (auto it = pending_ops_.begin(); it != pending_ops_.end();) {
+        const PendingOp& other = *it->second;
+        const bool settled = other.kind == "confirm" && other.object_id == op->object_id &&
+                             other.target_node == op->target_node;
+        it = settled ? pending_ops_.erase(it) : std::next(it);
     }
 
     {
@@ -2468,6 +2503,7 @@ std::vector<uint8_t> Coordinator::orchestrate_transfer(const std::string& kind, 
         dr.object_id = object_id;
         dr.generation = gen;
         dr.keep_as_replica = keep_source || !moved ? 1 : 0;
+        dr.keep_persistent = 1;  // a durable copy at the source stays listed and restorable
         Writer w;
         serialize_instruct_dispose(w, dr);
         try {
@@ -2587,6 +2623,9 @@ void Coordinator::handle_verify(const std::shared_ptr<Conn>& conn, uint64_t req_
         op->object_id = req.object_id;
         op->generation = gen;
         op->kind = "verify";
+        op->proposed_byte_size = byte_size;
+        op->proposed_crc = crc;
+        op->proposed_sha = sha;
         op->target_node = node;
         op->created_ms = now_unix_ms();
         op->timeout_ms = cfg_.op_timeout_ms;
@@ -2765,7 +2804,7 @@ void Coordinator::node_disconnected(uint64_t node_id, uint64_t expected_conn_id)
     // object to service with its authority still on an offline node.
     std::vector<uint64_t> ops_to_abort;
     for (auto& [token, op] : pending_ops_) {
-        bool involved = op->target_node == node_id || op->on_node == node_id;
+        bool involved = op->target_node == node_id || op->on_node == node_id || op->source_node == node_id;
         if (!involved) {
             auto active = objects_.find(op->object_id);
             involved = active != objects_.end() && active->second.active_op_token == token &&
@@ -2909,7 +2948,20 @@ void Coordinator::sweep_once() {
                 dead.push_back(nid);
             }
         }
-        for (uint64_t nid : dead) node_disconnected(nid);
+        for (uint64_t nid : dead) {
+            // The connection ends with the session: a node registers again only
+            // after it lost its connection.
+            {
+                std::lock_guard<std::mutex> conn_lock(conn_mutex_);
+                const auto current = node_conns_.find(nid);
+                const auto held = current == node_conns_.end() ? conns_.end() : conns_.find(current->second);
+                if (held != conns_.end()) {
+                    held->second->closed.store(true);
+                    held->second->sock.shutdown_both();
+                }
+            }
+            node_disconnected(nid);
+        }
 
         // Lease expiry.
         std::vector<ObjectId> expired;

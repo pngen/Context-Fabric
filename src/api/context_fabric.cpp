@@ -37,8 +37,12 @@ ObjectId ContextFabric::create_object(const ContextMetadata& metadata, uint64_t 
     // once the node reports the verified upload).
     for (int i = 0; i < 200; ++i) {
         ObjectInspectResp ir = session_.inspect(resp.object_id);
-        if (ir.has && ir.lifecycle == static_cast<uint32_t>(LifecycleState::Available) &&
-            ir.generation == resp.generation) {
+        // Once committed, another client may lease, move or write the object
+        // before this poll sees it.
+        const auto state = static_cast<LifecycleState>(ir.lifecycle);
+        if (ir.has && state != LifecycleState::Creating && state != LifecycleState::Recovering &&
+            state != LifecycleState::Corrupt && state != LifecycleState::Expired &&
+            state != LifecycleState::Released && !(ir.generation < resp.generation)) {
             return resp.object_id;
         }
         if (ir.has && ir.lifecycle == static_cast<uint32_t>(LifecycleState::Corrupt)) {

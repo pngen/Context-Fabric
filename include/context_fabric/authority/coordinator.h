@@ -162,7 +162,8 @@ private:
                                   const Generation& generation);
 
     // Asks a returning node to confirm the objects it is still authoritative
-    // for; each one returns to service when the node reports the bytes.
+    // for, which return to service when the node reports the bytes, and the
+    // replicas listed on it, which are dropped when it does not hold them.
     void confirm_returning_authority(uint64_t node_id);
 
     // Recovery at startup.

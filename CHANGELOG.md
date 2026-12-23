@@ -68,6 +68,26 @@ All notable changes to Context Fabric are recorded here.
 - CLI commands print an error when the coordinator is not reachable.
 - The CLI accepts paths outside ASCII on Windows.
 - Stopping the coordinator does not wait for the next sweep.
+- A migration keeps the persistent copy of the source node. It was deleted
+  while the coordinator still listed it.
+- A coordinator that restarts does not issue lease and operation ids of an
+  earlier epoch again, so a lease from before the restart cannot authorize a
+  write under a newer lease.
+- A replica on a node that registers again is verified, and is dropped when the
+  node no longer holds the bytes. It could be promoted without them.
+- A node whose session timed out is disconnected, so it registers again. It
+  stayed offline until it was restarted.
+- A copy left behind by an operation that was never committed does not refuse
+  the bytes of a later operation on the same generation.
+- Nodes that send to each other with all their transfer workers no longer wait
+  for each other. One extra worker never takes a send.
+- A restore is aborted when the node that holds the persistent copy disconnects.
+- A verification that overlaps a write or a delete is compared with the
+  generation it was requested for.
+- An id assigned by the coordinator is never the id of an existing object. It
+  could replace an object whose id a client had chosen.
+- Creating an object succeeds when another client leases, moves or writes the
+  object before its creator sees the commit.
 
 ## [1.0.0] - 2026-08-07
 

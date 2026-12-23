@@ -927,6 +927,7 @@ void serialize_instruct_dispose(Writer& w, const InstructDisposeReq& r) {
     w.u64(r.object_id.lo());
     w.u64(r.generation.value());
     serialize_bool_u8(w, r.keep_as_replica, "dispose keep_as_replica");
+    serialize_bool_u8(w, r.keep_persistent, "dispose keep_persistent");
 }
 InstructDisposeReq deserialize_instruct_dispose(Reader& r) {
     InstructDisposeReq m;
@@ -934,6 +935,7 @@ InstructDisposeReq deserialize_instruct_dispose(Reader& r) {
     m.object_id = read_object_id(r);
     m.generation = Generation::from_value(r.u64());
     m.keep_as_replica = deserialize_bool_u8(r, "dispose keep_as_replica");
+    m.keep_persistent = deserialize_bool_u8(r, "dispose keep_persistent");
     return m;
 }
 void serialize_instruct_shutdown(Writer& w, const InstructShutdownReq& r) {

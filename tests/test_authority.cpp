@@ -15,6 +15,7 @@
 #include "context_fabric/authority/client.h"
 #include "context_fabric/authority/coordinator.h"
 #include "context_fabric/authority/coordinator_store.h"
+#include "context_fabric/core/integrity.h"
 #include "context_fabric/core/prng.h"
 #include "context_fabric/core/version.h"
 #include "context_fabric/runtime/node_runtime.h"
@@ -295,6 +296,26 @@ struct ScriptedNode {
         const auto payload = expect(kMsgInstructRecv, timeout_ms);
         Reader r(payload.data(), payload.size());
         return deserialize_instruct_recv(r);
+    }
+    InstructVerifyReq expect_verify(uint64_t timeout_ms = 5000) {
+        const auto payload = expect(kMsgInstructVerify, timeout_ms);
+        Reader r(payload.data(), payload.size());
+        return deserialize_instruct_verify(r);
+    }
+    void answer(const InstructVerifyReq& asked, const RpcResult& result) {
+        DataResultMsg msg;
+        msg.op_token = asked.op_token;
+        msg.object_id = asked.object_id;
+        msg.generation = asked.generation;
+        msg.result = result;
+        if (result.ok) {
+            msg.bytes_moved = asked.byte_size;
+            msg.crc32c = asked.crc32c;
+            msg.sha = asked.sha;
+        }
+        Writer w;
+        serialize_data_result(w, msg);
+        send(kMsgDataResult, w.data());
     }
     void report_ok(const InstructRecvReq& instr) {
         DataResultMsg msg;
@@ -1201,4 +1222,349 @@ CF_TEST(client_session_does_not_take_a_late_response_for_the_next_one) {
     CF_CHECK(next == ErrKind::Transport);
     CF_CHECK(reconnected);
     CF_CHECK(after == ErrKind::None);
+}
+
+CF_TEST(authority_assigned_id_never_replaces_an_existing_object) {
+    TestCoordinator tc;
+    TestNode na("assigned-a", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("assigned-a").value();
+    // Names of the form the coordinator uses for the ids it assigns itself.
+    std::vector<ObjectId> chosen;
+    for (const char* name : {"obj20", "obj21", "obj22", "obj23"}) {
+        const ObjectId id = ObjectId::deterministic("test", name);
+        const ObjectCreateResp made =
+            cf.session().create_object(id, md_with(4096), node_a, ObjectId(), "create");
+        cf.session().upload_data(made.data_addr, made.op_token, made.object_id, made.generation,
+                                 generate_content(91, 1, 4096));
+        CF_REQUIRE(wait_until([&] { return lifecycle_of(cf, id) == kAvailable; }, 10000));
+        chosen.push_back(id);
+    }
+    for (uint64_t i = 0; i < 10; ++i) {
+        const ObjectId id = cf.create_object(md_with(8192), node_a, generate_content(92, i, 8192));
+        CF_CHECK(std::find(chosen.begin(), chosen.end(), id) == chosen.end());
+    }
+    for (const ObjectId& id : chosen) CF_CHECK(cf.inspect(id).metadata.byte_size == 4096);
+    CF_CHECK(cf.list("").ids.size() == 14);
+}
+
+CF_TEST(authority_create_succeeds_when_a_consumer_leases_the_object_first) {
+    TestCoordinator tc([](Coordinator::Config& cfg) {
+        cfg.session_timeout_ms = 60000;  // the scripted owner sends no heartbeats
+        cfg.create_timeout_ms = 60000;
+    });
+    ScriptedNode owner("leased-owner", tc.port());
+    ContextFabric creator;
+    ContextFabric consumer;
+    CF_REQUIRE(creator.connect("127.0.0.1", tc.port(), 5000));
+    CF_REQUIRE(consumer.connect("127.0.0.1", tc.port(), 5000));
+    // The upload takes far longer than the commit and the lease below.
+    constexpr size_t kBytes = 16u * 1024 * 1024;
+    const std::vector<uint8_t> content = generate_content(93, 1, kBytes);
+    const IntegrityId integrity = compute_integrity(content.data(), content.size());
+    ObjectId created;
+    auto creating = std::async(std::launch::async, [&] {
+        return kind_of([&] { created = creator.create_object(md_with(kBytes), owner.id(), content); });
+    });
+    InstructRecvReq instr = owner.expect_recv();
+    instr.crc32c = integrity.crc32c;
+    instr.sha = integrity.sha;
+    owner.report_ok(instr);
+    const bool leased = wait_until([&] {
+        return kind_of([&] { (void)consumer.acquire_read_lease(instr.object_id, owner.id(), 60000); }) ==
+               ErrKind::None;
+    }, 5000, 1);
+    const ErrKind result = creating.get();
+    CF_CHECK(leased);
+    CF_CHECK(result == ErrKind::None);
+    CF_CHECK(created == instr.object_id);
+}
+
+CF_TEST(authority_migration_keeps_the_persistent_copy_of_its_source) {
+    TestCoordinator tc;
+    TestNode na("durable-a", tc.port(), 64ull * 1024 * 1024, true);
+    TestNode nb("durable-b", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("durable-a").value();
+    const uint64_t node_b = NodeId::deterministic("durable-b").value();
+    const ObjectId id = cf.create_object(md_with(4096), node_a, generate_content(94, 1, 4096));
+    CF_CHECK(cf.persist(id, node_a) == node_a);
+    CF_CHECK(cf.migrate(id, node_b, StorageDomain::HostMemory, false).node_id == node_b);
+
+    // The serving copy at the source is released, its durable copy is not.
+    CF_CHECK(wait_until([&] { return na.node.objects().host_used() == 0; }, 5000));
+    CF_CHECK(lists_node(cf.inspect(id).persistent_nodes, node_a));
+    CF_CHECK(kind_of([&] { cf.restore(id, node_a); }) == ErrKind::None);
+    CF_CHECK(cf.inspect(id).authoritative_node == node_a);
+    cf.remove(id);
+    CF_CHECK(wait_until([&] { return na.node.objects().persistent_used() == 0; }, 5000));
+}
+
+CF_TEST(authority_ids_of_an_earlier_epoch_are_not_issued_again) {
+    const std::string store = TestCoordinator::make_store();
+    const std::string left_behind = TestCoordinator::make_store();
+    const auto config = [](const std::string& path) {
+        auto cfg = TestCoordinator::make_cfg(path);
+        cfg.session_timeout_ms = 60000;  // the scripted owner sends no heartbeats
+        return cfg;
+    };
+    Telemetry quiet;
+    quiet.set_stderr_enabled(false);
+    ObjectId id;
+    uint64_t highest = 0;
+    {
+        Coordinator first(config(store), quiet);
+        CF_REQUIRE(first.start());
+        ScriptedNode owner("epoch-owner", first.bound_port());
+        ContextFabric cf;
+        CF_REQUIRE(cf.connect("127.0.0.1", first.bound_port(), 5000));
+        auto creating = std::async(std::launch::async, [&] {
+            return kind_of([&] { id = cf.create_object(md_with(4096), owner.id(), generate_content(95, 1, 4096)); });
+        });
+        owner.report_ok(owner.expect_recv());
+        CF_REQUIRE(creating.get() == ErrKind::None);
+        for (int i = 0; i < 50; ++i) highest = cf.acquire_read_lease(id, owner.id(), 60000).lease_id;
+        // The file a coordinator that is killed now leaves behind.
+        fs::copy_file(store, left_behind);
+        cf.disconnect();
+        first.shutdown();
+    }
+    {
+        Coordinator second(config(left_behind), quiet);
+        CF_REQUIRE(second.start());
+        ScriptedNode owner("epoch-owner", second.bound_port());
+        owner.answer(owner.expect_verify(), RpcResult::success());
+        ContextFabric cf;
+        CF_REQUIRE(cf.connect("127.0.0.1", second.bound_port(), 5000));
+        CF_REQUIRE(wait_until([&] { return lifecycle_of(cf, id) == kAvailable; }, 5000));
+        CF_CHECK(cf.acquire_read_lease(id, owner.id(), 60000).lease_id > highest);
+        cf.disconnect();
+        second.shutdown();
+    }
+    std::error_code ec;
+    fs::remove(store, ec);
+    fs::remove(left_behind, ec);
+}
+
+CF_TEST(authority_replica_that_lost_its_bytes_leaves_service) {
+    TestCoordinator tc([](Coordinator::Config& cfg) { cfg.session_timeout_ms = 60000; });
+    auto na = std::make_unique<TestNode>("lostrep-a", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("lostrep-a").value();
+    const ObjectId dropped = cf.create_object(md_with(4096), node_a, generate_content(96, 1, 4096));
+    const ObjectId promoted = cf.create_object(md_with(4096), node_a, generate_content(96, 2, 4096));
+    auto replica = std::make_unique<ScriptedNode>("lostrep-b", tc.port());
+    for (const ObjectId& id : {dropped, promoted}) {
+        BlockedReplicate replicating(tc.port(), id, replica->id());
+        replica->report_ok(replica->expect_recv());
+        replicating.join();
+        CF_REQUIRE(!replicating.failed.load());
+    }
+
+    // The node restarts without the copies it held in memory.
+    replica.reset();
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    replica = std::make_unique<ScriptedNode>("lostrep-b", tc.port());
+    InstructVerifyReq about_dropped = replica->expect_verify();
+    InstructVerifyReq about_promoted = replica->expect_verify();
+    if (about_dropped.object_id != dropped) std::swap(about_dropped, about_promoted);
+    const RpcResult not_held = RpcResult::failure(ErrKind::NotFound, "no local copy to verify");
+    replica->answer(about_dropped, not_held);
+    CF_CHECK(wait_until([&] { return cf.inspect(dropped).replica_nodes.empty(); }, 5000));
+
+    // The authority leaves before the second answer: the replica is promoted
+    // and leased, and leaves service when the answer comes.
+    na.reset();
+    CF_REQUIRE(wait_until([&] {
+        const auto ir = cf.inspect(promoted);
+        return ir.authoritative_node == replica->id() && ir.lifecycle == kAvailable;
+    }, 5000));
+    CF_CHECK(lifecycle_of(cf, dropped) == static_cast<uint32_t>(LifecycleState::Recovering));
+    (void)cf.acquire_read_lease(promoted, replica->id(), 60000);
+    replica->answer(about_promoted, not_held);
+    CF_CHECK(wait_until([&] {
+        return lifecycle_of(cf, promoted) == static_cast<uint32_t>(LifecycleState::Recovering);
+    }, 5000));
+}
+
+CF_TEST(authority_answer_from_before_a_restore_does_not_undo_it) {
+    TestCoordinator tc([](Coordinator::Config& cfg) { cfg.session_timeout_ms = 60000; });
+    constexpr uint32_t kCaps = kCapHostMemory | kCapLocalPersistent;
+    auto node = std::make_unique<ScriptedNode>("settled-a", tc.port(), kCaps);
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    ObjectId id;
+    auto creating = std::async(std::launch::async, [&] {
+        return kind_of([&] { id = cf.create_object(md_with(4096), node->id(), generate_content(97, 1, 4096)); });
+    });
+    node->report_ok(node->expect_recv());
+    CF_REQUIRE(creating.get() == ErrKind::None);
+    auto persisting =
+        std::async(std::launch::async, [&] { return kind_of([&] { cf.persist(id, node->id()); }); });
+    node->report_ok(node->expect_recv());
+    CF_REQUIRE(persisting.get() == ErrKind::None);
+
+    node.reset();
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 0; }, 10000));
+    node = std::make_unique<ScriptedNode>("settled-a", tc.port(), kCaps);
+    const InstructVerifyReq asked = node->expect_verify();
+    auto restoring =
+        std::async(std::launch::async, [&] { return kind_of([&] { cf.restore(id, node->id()); }); });
+    node->report_ok(node->expect_recv());
+    CF_REQUIRE(restoring.get() == ErrKind::None);
+    node->answer(asked, RpcResult::failure(ErrKind::NotFound, "no local copy to verify"));
+    // One acknowledgement for the restore, one for the late answer.
+    (void)node->expect(kMsgDataResultResp, 5000);
+    (void)node->expect(kMsgDataResultResp, 5000);
+    CF_CHECK(lifecycle_of(cf, id) == kAvailable);
+}
+
+CF_TEST(authority_connection_of_a_node_that_timed_out_is_closed) {
+    TestCoordinator tc([](Coordinator::Config& cfg) { cfg.session_timeout_ms = 500; });
+    ScriptedNode node("timed-out-a", tc.port());
+    // It sends no heartbeat. A node registers again only when it loses its
+    // connection, so an open one would keep it offline.
+    const ErrKind ended = kind_of([&] { (void)node.expect(kMsgInstructShutdown, 10000); });
+    CF_CHECK(ended != ErrKind::None);
+    CF_CHECK(ended != ErrKind::Timeout);
+    CF_CHECK(tc.coord.online_node_count() == 0);
+}
+
+CF_TEST(authority_leftover_copy_does_not_refuse_a_later_object) {
+    TestCoordinator tc;
+    TestNode na("leftover-a", tc.port(), 64ull * 1024 * 1024, false);
+    TestNode nb("leftover-b", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("leftover-a").value();
+    const uint64_t node_b = NodeId::deterministic("leftover-b").value();
+    // Both nodes still hold the bytes of an operation that never committed.
+    const ObjectId id = ObjectId::deterministic("test", "leftover");
+    const ContextMetadata stale_md = md_with(4096);
+    const std::vector<uint8_t> stale = generate_content(98, 1, 4096);
+    for (NodeRuntime* node : {&na.node, &nb.node}) {
+        node->objects().store(id, Generation::first(), CopyRole::Authoritative, StorageDomain::HostMemory,
+                              &stale_md, stale.data(), stale.size());
+    }
+    const ObjectCreateResp made =
+        cf.session().create_object(id, md_with(8192), node_a, ObjectId(), "create");
+    cf.session().upload_data(made.data_addr, made.op_token, made.object_id, made.generation,
+                             generate_content(98, 2, 8192));
+    CF_REQUIRE(wait_until([&] { return lifecycle_of(cf, id) == kAvailable; }, 10000));
+    CF_CHECK(kind_of([&] { cf.replicate(id, node_b); }) == ErrKind::None);
+    CF_CHECK(cf.verify(id, node_a, true).ok);
+    CF_CHECK(kind_of([&] { cf.verify(id, node_b, true); }) == ErrKind::None);
+}
+
+CF_TEST(authority_nodes_that_send_to_each_other_do_not_wait_for_each_other) {
+    TestCoordinator tc([](Coordinator::Config& cfg) { cfg.op_timeout_ms = 10000; });
+    Telemetry quiet;
+    quiet.set_stderr_enabled(false);
+    std::vector<std::unique_ptr<NodeRuntime>> nodes;
+    for (const char* name : {"mutual-a", "mutual-b"}) {
+        auto cfg = TestNode::make_cfg(name, tc.port(), 64ull * 1024 * 1024, false, "");
+        cfg.transfer_workers = 1;
+        nodes.push_back(std::make_unique<NodeRuntime>(cfg, quiet));
+        CF_REQUIRE(nodes.back()->start());
+    }
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    constexpr size_t kBytes = 512u * 1024;
+    std::vector<ObjectId> held[2];
+    for (size_t n = 0; n < 2; ++n) {
+        for (uint64_t i = 0; i < 8; ++i) {
+            held[n].push_back(
+                cf.create_object(md_with(kBytes), nodes[n]->node_id().value(), generate_content(99, n * 8 + i, kBytes)));
+        }
+    }
+    std::atomic<int> failures{0};
+    std::vector<std::thread> clients;
+    for (size_t n = 0; n < 2; ++n) {
+        clients.emplace_back([&, n] {
+            ContextFabric client;
+            if (!client.connect("127.0.0.1", tc.port(), 5000)) {
+                ++failures;
+                return;
+            }
+            for (const ObjectId& id : held[n]) {
+                if (failures.load() != 0) return;
+                if (kind_of([&] { client.replicate(id, nodes[1 - n]->node_id().value()); }) != ErrKind::None) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    for (auto& client : clients) client.join();
+    CF_CHECK(failures.load() == 0);
+}
+
+CF_TEST(authority_restore_ends_when_the_node_with_the_persistent_copy_leaves) {
+    TestCoordinator tc([](Coordinator::Config& cfg) { cfg.session_timeout_ms = 60000; });
+    TestNode na("source-gone-a", tc.port(), 64ull * 1024 * 1024, false);
+    TestNode nb("source-gone-b", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 2; }, 10000));
+    ScriptedNode holder("source-gone-holder", tc.port(), kCapHostMemory | kCapLocalPersistent);
+    ContextFabric cf;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("source-gone-a").value();
+    const uint64_t node_b = NodeId::deterministic("source-gone-b").value();
+    const ObjectId id = cf.create_object(md_with(4096), node_a, generate_content(100, 1, 4096));
+    auto persisting =
+        std::async(std::launch::async, [&] { return kind_of([&] { cf.persist(id, holder.id()); }); });
+    holder.report_ok(holder.expect_recv());
+    CF_REQUIRE(persisting.get() == ErrKind::None);
+
+    auto restoring = std::async(std::launch::async, [&] { return kind_of([&] { cf.restore(id, node_b); }); });
+    (void)holder.expect(kMsgInstructSend, 5000);
+    const auto left = std::chrono::steady_clock::now();
+    holder.stop();
+    CF_CHECK(restoring.get() != ErrKind::None);
+    CF_CHECK(elapsed_ms(left) < 10000);
+    const auto after = cf.inspect(id);
+    CF_CHECK(after.lifecycle == kAvailable);
+    CF_CHECK(after.authoritative_node == node_a);
+}
+
+CF_TEST(authority_verify_is_compared_with_the_generation_it_was_requested_for) {
+    TestCoordinator tc([](Coordinator::Config& cfg) {
+        cfg.session_timeout_ms = 60000;
+        cfg.op_timeout_ms = 10000;
+    });
+    TestNode na("overlap-a", tc.port(), 64ull * 1024 * 1024, false);
+    CF_REQUIRE(wait_until([&] { return tc.coord.online_node_count() == 1; }, 10000));
+    ScriptedNode holder("overlap-holder", tc.port());
+    ContextFabric cf;
+    ContextFabric verifier;
+    CF_REQUIRE(cf.connect("127.0.0.1", tc.port(), 5000));
+    CF_REQUIRE(verifier.connect("127.0.0.1", tc.port(), 5000));
+    const uint64_t node_a = NodeId::deterministic("overlap-a").value();
+    const ObjectId id = cf.create_object(md_with(4096), node_a, generate_content(101, 1, 4096));
+    const auto verify_on_holder = [&] {
+        return std::async(std::launch::async, [&] {
+            bool ok = false;
+            (void)kind_of([&] { ok = verifier.verify(id, holder.id(), false).ok; });
+            return ok;
+        });
+    };
+
+    auto during_write = verify_on_holder();
+    const InstructVerifyReq before_write = holder.expect_verify();
+    const Lease lease = cf.acquire_write_lease(id, node_a, 60000);
+    CF_CHECK(cf.write_generation(id, lease, generate_content(101, 2, 8192)).value() == 2);
+    holder.answer(before_write, RpcResult::success());
+    CF_CHECK(during_write.get());
+
+    auto during_delete = verify_on_holder();
+    const InstructVerifyReq before_delete = holder.expect_verify();
+    cf.remove(id, true);
+    holder.answer(before_delete, RpcResult::success());
+    CF_CHECK(during_delete.get());
 }

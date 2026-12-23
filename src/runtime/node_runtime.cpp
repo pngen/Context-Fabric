@@ -82,16 +82,21 @@ void NodeRuntime::enqueue_job(Job&& job) {
     queue_cv_.notify_all();
 }
 
-NodeRuntime::Job NodeRuntime::dequeue_job() {
+NodeRuntime::Job NodeRuntime::dequeue_job(bool takes_sends) {
     std::unique_lock<std::mutex> lock(queue_mutex_);
-    queue_cv_.wait(lock, [&] { return !queue_.empty() || !running_.load(); });
-    if (queue_.empty()) {
+    auto next = queue_.end();
+    queue_cv_.wait(lock, [&] {
+        next = std::find_if(queue_.begin(), queue_.end(),
+                            [&](const Job& job) { return takes_sends || job.kind != Job::kSend; });
+        return next != queue_.end() || !running_.load();
+    });
+    if (next == queue_.end()) {
         Job job;
         job.kind = Job::kRecv;  // sentinel; will be dropped
         return job;
     }
-    Job job = std::move(queue_.front());
-    queue_.pop_front();
+    Job job = std::move(*next);
+    queue_.erase(next);
     queue_cv_.notify_all();
     return job;
 }
@@ -134,7 +139,7 @@ bool NodeRuntime::start() {
     {
         std::lock_guard<std::mutex> socket_lock(active_socket_mutex_);
         active_sockets_.clear();
-        active_sockets_.reserve(cfg_.transfer_workers);
+        active_sockets_.reserve(cfg_.transfer_workers + 1);
     }
     worker_threads_.clear();
     caps_ = NodeCapabilities{};
@@ -193,10 +198,14 @@ bool NodeRuntime::start() {
 
     running_.store(true);
     try {
-        worker_threads_.reserve(cfg_.transfer_workers);
+        // The extra worker never takes a send, which waits for a worker of the
+        // receiving node: nodes whose workers all send to each other would
+        // otherwise wait until the transfers time out.
+        worker_threads_.reserve(cfg_.transfer_workers + 1);
         for (size_t i = 0; i < cfg_.transfer_workers; ++i) {
-            worker_threads_.emplace_back([this] { worker_loop(); });
+            worker_threads_.emplace_back([this] { worker_loop(true); });
         }
+        worker_threads_.emplace_back([this] { worker_loop(false); });
         accept_thread_ = std::thread([this] { accept_loop(); });
         heartbeat_thread_ = std::thread([this] { heartbeat_loop(); });
         control_thread_ = std::thread([this] { control_loop(); });
@@ -469,9 +478,9 @@ void NodeRuntime::accept_loop() {
     }
 }
 
-void NodeRuntime::worker_loop() {
+void NodeRuntime::worker_loop(bool takes_sends) {
     while (running_.load()) {
-        Job job = dequeue_job();
+        Job job = dequeue_job(takes_sends);
         if (!running_.load()) break;
         try {
             switch (job.kind) {
@@ -661,6 +670,13 @@ void NodeRuntime::handle_instruct_dispose(const InstructDisposeReq& instr) {
         d.field("id", instr.object_id.to_hex());
         d.field("gen", instr.generation.value());
         telemetry_.emit("node.copy_demoted", d);
+    } else if (instr.keep_persistent) {
+        objects_.remove_domain(instr.object_id, instr.generation, StorageDomain::AcceleratorLocal);
+        objects_.remove_domain(instr.object_id, instr.generation, StorageDomain::HostMemory);
+        JsonObject d;
+        d.field("id", instr.object_id.to_hex());
+        d.field("gen", instr.generation.value());
+        telemetry_.emit("node.serving_copy_disposed", d);
     } else {
         objects_.remove(instr.object_id, instr.generation);
         // Persistent records recovered after a node restart predate the
@@ -1010,6 +1026,16 @@ void NodeRuntime::do_recv(Socket sock) {
     }
 
     try {
+        // The coordinator authorized these bytes for this generation. A
+        // resident copy with other bytes was never committed, or belongs to an
+        // object that was deleted while this node was away, and is replaced.
+        if (objects_.has_copy(instr.object_id, instr.generation)) {
+            try {
+                objects_.verify(instr.object_id, instr.generation, received.crc32c, received.sha, false, needed);
+            } catch (const CfError&) {
+                objects_.remove(instr.object_id, instr.generation);
+            }
+        }
         if (domain == StorageDomain::AcceleratorLocal) {
             uint8_t* device = nullptr;
             try {
